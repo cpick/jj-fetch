@@ -9,6 +9,11 @@ use crate::log::log;
 use crate::power::{self, PowerSource};
 use crate::run_loop;
 
+/// How long to wait to fetch after the computer wakes, or the user logs in or unlocks it: long
+/// enough for the network to come back after waking, and for waking and then unlocking to cause
+/// just one fetch.
+pub const SETTLE: Duration = Duration::from_secs(10);
+
 /// Calls `fetch` every `interval` while on AC power, forever.
 ///
 /// Rather than checking the power source periodically, it waits for IOKit to say that it changed.
@@ -30,29 +35,41 @@ pub fn run(interval: Duration, mut fetch: impl FnMut() + Send + 'static) -> Stri
 /// Sends the power source to `sender` now, and each time it changes, forever.
 ///
 /// Returns only if it can't subscribe to the notifications.
-fn watch(sender: Sender<Result<PowerSource, String>>) -> Result<Infallible, String> {
+fn watch(sender: Sender<Event>) -> Result<Infallible, String> {
     power::subscribe(move |source| {
         // Only fails if the fetching thread has gone, which only a panic (aborting) could cause.
-        let _ = sender.send(source);
+        let _ = sender.send(Event::Power(source));
     })?;
     run_loop::run()
 }
 
-/// What waiting for the power source to change came to.
+/// Something that happened that may call for a fetch.
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    /// The power source changed, to this (or to something that couldn't be read).
+    Power(Result<PowerSource, String>),
+    /// The computer woke from sleep: not a "dark wake", like Power Nap's, that leaves the display
+    /// off.
+    Woke,
+    /// The console changed: whether the user is now logged in to it, with its screen unlocked
+    /// (or something that couldn't be read).
+    Console(Result<bool, String>),
+}
+
+/// What waiting for an event came to.
 #[derive(Debug, PartialEq)]
 pub enum Wait {
-    /// The power source changed, to this (or to something that couldn't be read).
-    Changed(Result<PowerSource, String>),
+    /// This happened.
+    Event(Event),
     /// The timeout passed first.
     TimedOut,
-    /// The power source won't be reported again.
+    /// Nothing more will be reported.
     Closed,
 }
 
-/// Reports changes to the power source, and the time.
-pub trait PowerChanges {
-    /// Waits for the power source to change, for up to `timeout`, or for as long as it takes if
-    /// `None`.
+/// Reports events, and the time.
+pub trait Events {
+    /// Waits for an event, for up to `timeout`, or for as long as it takes if `None`.
     fn wait(&mut self, timeout: Option<Duration>) -> Wait;
 
     /// The current wall-clock time, which, unlike `Instant` on macOS, keeps counting while the
@@ -60,17 +77,17 @@ pub trait PowerChanges {
     fn now(&self) -> SystemTime;
 }
 
-/// Power source changes, as sent by `watch` to a channel.
-pub struct Notifications(pub Receiver<Result<PowerSource, String>>);
+/// Events, as sent by `watch` to a channel.
+pub struct Notifications(pub Receiver<Event>);
 
-impl PowerChanges for Notifications {
+impl Events for Notifications {
     fn wait(&mut self, timeout: Option<Duration>) -> Wait {
         let received = match timeout {
             Some(timeout) => self.0.recv_timeout(timeout),
             None => self.0.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         match received {
-            Ok(source) => Wait::Changed(source),
+            Ok(event) => Wait::Event(event),
             Err(RecvTimeoutError::Timeout) => Wait::TimedOut,
             Err(RecvTimeoutError::Disconnected) => Wait::Closed,
         }
@@ -81,21 +98,21 @@ impl PowerChanges for Notifications {
     }
 }
 
-/// Calls `fetch` every `interval` while `power` last said the computer is on AC power, until
-/// `power` closes.
+/// Calls `fetch` every `interval` while `events` last said the computer is on AC power, until
+/// `events` closes.
 ///
-/// Off AC power, it waits for a change without a timeout, so nothing wakes the CPU until the
+/// Off AC power, it waits for an event without a timeout, so nothing wakes the CPU until the
 /// computer is plugged in.
 pub fn fetch_while_on_ac_power(
     interval: Duration,
-    power: &mut impl PowerChanges,
+    events: &mut impl Events,
     mut fetch: impl FnMut(),
 ) {
     let mut schedule = Schedule::new(interval);
     let mut source = None;
     loop {
         let timeout = if source == Some(Ok(PowerSource::Ac)) {
-            let now = power.now();
+            let now = events.now();
             if schedule.is_due(now) {
                 schedule.record_fetch(now);
                 fetch();
@@ -106,8 +123,8 @@ pub fn fetch_while_on_ac_power(
             None
         };
 
-        match power.wait(timeout) {
-            Wait::Changed(new_source) => {
+        match events.wait(timeout) {
+            Wait::Event(Event::Power(new_source)) => {
                 if source.as_ref() != Some(&new_source) {
                     match &new_source {
                         Ok(PowerSource::Ac) => log!("on AC power: fetching"),
@@ -119,7 +136,7 @@ pub fn fetch_while_on_ac_power(
                 }
                 source = Some(new_source);
             }
-            Wait::TimedOut => {}
+            Wait::Event(Event::Woke | Event::Console(_)) | Wait::TimedOut => {}
             Wait::Closed => return,
         }
     }
@@ -222,22 +239,22 @@ mod tests {
         assert_eq!(schedule.until_due(at(99)), Duration::ZERO);
     }
 
-    /// Plays back scripted power source changes in virtual time, recording how the daemon waits.
-    struct FakePower {
+    /// Plays back scripted events in virtual time, recording how the daemon waits.
+    struct FakeEvents {
         clock: Rc<Cell<SystemTime>>,
-        /// When each change happens, relative to the start.
-        changes: VecDeque<(Duration, Result<PowerSource, String>)>,
-        /// When to close, if not already waiting for a change that'll never come.
+        /// When each event happens, relative to the start.
+        events: VecDeque<(Duration, Event)>,
+        /// When to close, if not already waiting for an event that'll never come.
         end: Duration,
         /// When the daemon waited, and for how long.
         waits: Vec<(Duration, Option<Duration>)>,
     }
 
-    impl FakePower {
-        fn new(changes: Vec<(Duration, Result<PowerSource, String>)>, end: Duration) -> Self {
-            FakePower {
+    impl FakeEvents {
+        fn new(events: Vec<(Duration, Event)>, end: Duration) -> Self {
+            FakeEvents {
                 clock: Rc::new(Cell::new(at(0))),
-                changes: changes.into(),
+                events: events.into(),
                 end,
                 waits: Vec::new(),
             }
@@ -267,16 +284,16 @@ mod tests {
         }
     }
 
-    impl PowerChanges for FakePower {
+    impl Events for FakeEvents {
         fn wait(&mut self, timeout: Option<Duration>) -> Wait {
             let now = self.elapsed();
             self.waits.push((now, timeout));
             let deadline = timeout.map(|timeout| now + timeout);
-            match self.changes.front() {
-                Some((change_at, _)) if deadline.is_none_or(|deadline| *change_at <= deadline) => {
-                    let (change_at, source) = self.changes.pop_front().unwrap();
-                    self.clock.set(at(0) + change_at.max(now));
-                    Wait::Changed(source)
+            match self.events.front() {
+                Some((event_at, _)) if deadline.is_none_or(|deadline| *event_at <= deadline) => {
+                    let (event_at, event) = self.events.pop_front().unwrap();
+                    self.clock.set(at(0) + event_at.max(now));
+                    Wait::Event(event)
                 }
                 _ => match deadline {
                     Some(deadline) if deadline <= self.end => {
@@ -293,52 +310,60 @@ mod tests {
         }
     }
 
+    fn power(source: PowerSource) -> Event {
+        Event::Power(Ok(source))
+    }
+
+    fn console(active: bool) -> Event {
+        Event::Console(Ok(active))
+    }
+
     #[test]
     fn fetches_immediately_and_then_every_interval_on_ac_power() {
-        let mut power = FakePower::new(vec![(minutes(0), Ok(PowerSource::Ac))], minutes(50));
+        let mut events = FakeEvents::new(vec![(minutes(0), power(PowerSource::Ac))], minutes(50));
 
-        let fetches = power.run();
+        let fetches = events.run();
 
         assert_eq!(fetches, [minutes(0), minutes(15), minutes(30), minutes(45)]);
     }
 
     #[test]
     fn never_sets_a_timer_off_ac_power() {
-        let mut power = FakePower::new(
+        let mut events = FakeEvents::new(
             vec![
-                (minutes(0), Ok(PowerSource::Battery)),
-                (minutes(20), Ok(PowerSource::Ups)),
-                (minutes(40), Err("no idea".to_owned())),
+                (minutes(0), power(PowerSource::Battery)),
+                (minutes(20), power(PowerSource::Ups)),
+                (minutes(40), Event::Power(Err("no idea".to_owned()))),
             ],
             minutes(120),
         );
 
-        let fetches = power.run();
+        let fetches = events.run();
 
         assert_eq!(fetches, []);
-        assert_eq!(power.waits.len(), 4, "{:?}", power.waits);
-        assert_eq!(power.timeouts_within(minutes(0)..minutes(120)), [None; 4]);
+        assert_eq!(events.waits.len(), 4, "{:?}", events.waits);
+        assert_eq!(events.timeouts_within(minutes(0)..minutes(120)), [None; 4]);
     }
 
     #[test]
     fn stops_when_unplugged_and_resumes_when_plugged_in() {
-        let mut power = FakePower::new(
+        let mut events = FakeEvents::new(
             vec![
-                (minutes(0), Ok(PowerSource::Ac)),
-                (minutes(5), Ok(PowerSource::Battery)),
+                (minutes(0), power(PowerSource::Ac)),
+                (minutes(5), power(PowerSource::Battery)),
                 // Overdue by now, so it fetches as soon as it's plugged in.
-                (minutes(40), Ok(PowerSource::Ac)),
-                (minutes(50), Ok(PowerSource::Battery)),
+                (minutes(40), power(PowerSource::Ac)),
+                (minutes(50), power(PowerSource::Battery)),
             ],
             minutes(120),
         );
 
-        let fetches = power.run();
+        let fetches = events.run();
 
         assert_eq!(fetches, [minutes(0), minutes(40)]);
         let unplugged = [minutes(5)..minutes(40), minutes(50)..minutes(120)];
         for range in unplugged {
-            let timeouts = power.timeouts_within(range.clone());
+            let timeouts = events.timeouts_within(range.clone());
             assert!(!timeouts.is_empty(), "{range:?}");
             assert!(
                 timeouts.iter().all(Option::is_none),
@@ -349,18 +374,157 @@ mod tests {
 
     #[test]
     fn waits_out_the_interval_when_plugged_back_in_soon() {
-        let mut power = FakePower::new(
+        let mut events = FakeEvents::new(
             vec![
-                (minutes(0), Ok(PowerSource::Ac)),
-                (minutes(5), Ok(PowerSource::Battery)),
-                (minutes(6), Ok(PowerSource::Ac)),
+                (minutes(0), power(PowerSource::Ac)),
+                (minutes(5), power(PowerSource::Battery)),
+                (minutes(6), power(PowerSource::Ac)),
             ],
             minutes(40),
         );
 
-        let fetches = power.run();
+        let fetches = events.run();
 
         assert_eq!(fetches, [minutes(0), minutes(15), minutes(30)]);
+    }
+
+    #[test]
+    fn fetches_soon_after_waking() {
+        let mut events = FakeEvents::new(
+            vec![
+                (minutes(0), power(PowerSource::Ac)),
+                (minutes(5), Event::Woke),
+            ],
+            minutes(25),
+        );
+
+        let fetches = events.run();
+
+        // The next periodic fetch is an interval after the wake's.
+        assert_eq!(
+            fetches,
+            [minutes(0), minutes(5) + SETTLE, minutes(20) + SETTLE]
+        );
+    }
+
+    #[test]
+    fn fetches_soon_after_logging_in_or_unlocking() {
+        let mut events = FakeEvents::new(
+            vec![
+                (minutes(0), power(PowerSource::Ac)),
+                (minutes(0), console(false)),
+                // Logging in.
+                (minutes(3), console(true)),
+                // Locking the screen.
+                (minutes(5), console(false)),
+                // Unlocking it.
+                (minutes(7), console(true)),
+            ],
+            minutes(10),
+        );
+
+        let fetches = events.run();
+
+        assert_eq!(
+            fetches,
+            [minutes(0), minutes(3) + SETTLE, minutes(7) + SETTLE]
+        );
+    }
+
+    #[test]
+    fn does_not_fetch_for_the_console_staying_active() {
+        let mut events = FakeEvents::new(
+            vec![
+                (minutes(0), power(PowerSource::Ac)),
+                // Already logged in when the daemon starts.
+                (minutes(0), console(true)),
+                // Some other change to the console, like an app asking for secure input.
+                (minutes(3), console(true)),
+                // Couldn't tell, and then could again.
+                (minutes(5), Event::Console(Err("no idea".to_owned()))),
+                (minutes(6), console(true)),
+            ],
+            minutes(10),
+        );
+
+        let fetches = events.run();
+
+        assert_eq!(fetches, [minutes(0)]);
+    }
+
+    #[test]
+    fn fetches_once_for_waking_and_then_unlocking() {
+        let mut events = FakeEvents::new(
+            vec![
+                (minutes(0), power(PowerSource::Ac)),
+                (minutes(0), console(true)),
+                // Locked when going to sleep.
+                (minutes(4), console(false)),
+                (minutes(5), Event::Woke),
+                (minutes(5) + Duration::from_secs(3), console(true)),
+            ],
+            minutes(10),
+        );
+
+        let fetches = events.run();
+
+        assert_eq!(fetches, [minutes(0), minutes(5) + SETTLE]);
+    }
+
+    #[test]
+    fn a_periodic_fetch_counts_as_the_fetch_after_waking() {
+        let mut events = FakeEvents::new(
+            vec![
+                (minutes(0), power(PowerSource::Ac)),
+                (minutes(15) - Duration::from_secs(5), Event::Woke),
+            ],
+            minutes(20),
+        );
+
+        let fetches = events.run();
+
+        assert_eq!(fetches, [minutes(0), minutes(15)]);
+    }
+
+    #[test]
+    fn does_not_fetch_after_waking_logging_in_or_unlocking_off_ac_power() {
+        let mut events = FakeEvents::new(
+            vec![
+                (minutes(0), power(PowerSource::Battery)),
+                (minutes(0), console(false)),
+                (minutes(5), Event::Woke),
+                (minutes(6), console(true)),
+                (minutes(7), console(false)),
+                (minutes(8), console(true)),
+            ],
+            minutes(30),
+        );
+
+        let fetches = events.run();
+
+        assert_eq!(fetches, []);
+        assert_eq!(events.timeouts_within(minutes(0)..minutes(30)), [None; 7]);
+    }
+
+    #[test]
+    fn unplugging_soon_after_waking_cancels_its_fetch() {
+        let mut events = FakeEvents::new(
+            vec![
+                (minutes(0), power(PowerSource::Ac)),
+                (minutes(5), Event::Woke),
+                (
+                    minutes(5) + Duration::from_secs(5),
+                    power(PowerSource::Battery),
+                ),
+                // Not yet due.
+                (minutes(6), power(PowerSource::Ac)),
+            ],
+            minutes(20),
+        );
+
+        let fetches = events.run();
+
+        assert_eq!(fetches, [minutes(0), minutes(15)]);
     }
 
     #[test]
@@ -368,15 +532,15 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         let mut notifications = Notifications(receiver);
 
-        sender.send(Ok(PowerSource::Battery)).unwrap();
+        sender.send(power(PowerSource::Battery)).unwrap();
         assert_eq!(
             notifications.wait(None),
-            Wait::Changed(Ok(PowerSource::Battery))
+            Wait::Event(power(PowerSource::Battery))
         );
-        sender.send(Ok(PowerSource::Ac)).unwrap();
+        sender.send(Event::Woke).unwrap();
         assert_eq!(
             notifications.wait(Some(Duration::ZERO)),
-            Wait::Changed(Ok(PowerSource::Ac))
+            Wait::Event(Event::Woke)
         );
         assert_eq!(
             notifications.wait(Some(Duration::from_millis(1))),
