@@ -73,8 +73,9 @@ in
 {
   options.services.jj-fetch = {
     enable = lib.mkEnableOption ''
-      fetching all remotes of users' Jujutsu repositories periodically while on AC power, from
-      boot, whether or not the users are logged in
+      fetching all remotes of users' Jujutsu repositories periodically, and when they wake their
+      Mac, log in, or unlock it, while on AC power, from boot, whether or not the users are logged
+      in
     '';
 
     package = mkOption {

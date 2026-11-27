@@ -31,7 +31,8 @@ struct Cli {
 enum Command {
     /// Fetch all remotes of every repository once
     Fetch(FetchArgs),
-    /// Fetch all remotes of every repository periodically, while on AC power
+    /// Fetch all remotes of every repository periodically, and on waking, logging in, and
+    /// unlocking, while on AC power
     Daemon {
         #[command(flatten)]
         fetch: FetchArgs,

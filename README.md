@@ -1,7 +1,7 @@
 # jj-fetch
 
 Fetches the bookmarks of all remotes of every [Jujutsu](https://jj-vcs.dev) repository in some
-directories, once or periodically while the Mac is plugged in.
+directories, once or periodically, and whenever you get back to your Mac, while it's plugged in.
 
 ## Usage
 
@@ -9,7 +9,8 @@ directories, once or periodically while the Mac is plugged in.
 jj-fetch list ~/src            # the repositories that would be fetched
 jj-fetch fetch ~/src           # fetch them all once
 jj-fetch power                 # the current power source, according to IOKit
-jj-fetch daemon ~/src          # fetch every 15 minutes, while on AC power
+jj-fetch daemon ~/src          # fetch every 15 minutes, and on waking, logging in, and
+                               # unlocking, while on AC power
 ```
 
 For each repository, `jj-fetch` runs:
@@ -34,6 +35,13 @@ jj --repository <workspace> --ignore-working-copy git fetch --all-remotes
   power. So, while unplugged, it sets no timers and doesn't wake the CPU at all. When plugged back
   in, it fetches right away if a fetch is overdue. A fetch already running when the Mac is unplugged
   is allowed to finish. Fetches that changed nothing aren't logged.
+- **Waking, logging in, and unlocking:** while on AC power, the daemon also fetches 10 seconds
+  after the Mac wakes from sleep, or after you log in at its console, switch back to your account,
+  or unlock its screen. The delay gives the network time to come back after waking, and makes
+  waking and then unlocking cause a single fetch. The next periodic fetch is an interval later.
+  IOKit reports all of these, even to a daemon that isn't running in your login session: waking
+  through `IORegisterForSystemPower`, which ignores the "dark wakes" of Power Nap, and logging in
+  and unlocking through changes to the console's login sessions (`IOConsoleUsers`).
 
 Run `jj-fetch help <command>` for all options.
 
