@@ -1,7 +1,9 @@
 //! Reading the current power source from IOKit's power sources API.
 
-use std::convert::Infallible;
 use std::fmt;
+
+#[cfg(target_os = "macos")]
+use crate::run_loop;
 
 /// What the computer is drawing power from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,21 +69,19 @@ pub fn current() -> Result<PowerSource, String> {
         .ok_or_else(|| format!("unknown power source type {power_type:?}"))
 }
 
-/// Calls `on_change` with the current power source, and again each time the computer switches
-/// between AC power and a limited source (its battery or a UPS), forever.
+/// Calls `on_change` with the current power source now, and again, from the current thread's run
+/// loop, each time the computer switches between AC power and a limited source (its battery or a
+/// UPS).
 ///
-/// Between switches, the calling thread sleeps in its run loop, without waking the CPU. Returns
-/// only if it can't subscribe to IOKit's notifications.
+/// Fails if it can't subscribe to IOKit's notifications.
 #[cfg(target_os = "macos")]
-pub fn watch(
+pub fn subscribe(
     on_change: impl FnMut(Result<PowerSource, String>) + 'static,
-) -> Result<Infallible, String> {
+) -> Result<(), String> {
     use std::ffi::c_void;
 
     use core_foundation::base::TCFType;
-    use core_foundation::runloop::{
-        CFRunLoop, CFRunLoopSource, CFRunLoopSourceRef, kCFRunLoopDefaultMode,
-    };
+    use core_foundation::runloop::{CFRunLoopSource, CFRunLoopSourceRef};
 
     type OnChange = Box<dyn FnMut(Result<PowerSource, String>)>;
 
@@ -112,23 +112,18 @@ pub fn watch(
     }
     // SAFETY: `source` is a non-null reference that we own.
     let source = unsafe { CFRunLoopSource::wrap_under_create_rule(source) };
-    let run_loop = CFRunLoop::get_current();
-    // SAFETY: `kCFRunLoopDefaultMode` is an immutable constant.
-    run_loop.add_source(&source, unsafe { kCFRunLoopDefaultMode });
+    run_loop::add(&source);
 
     // Having subscribed, any later change will be reported, too.
     changed(context.cast());
-    loop {
-        // Returns only if the run loop has nothing left to wait for, which it always will.
-        CFRunLoop::run_current();
-    }
+    Ok(())
 }
 
-/// Calls `on_change` with the current power source, and again each time it changes, forever.
+/// Calls `on_change` with the current power source now, and again each time it changes.
 #[cfg(not(target_os = "macos"))]
-pub fn watch(
+pub fn subscribe(
     on_change: impl FnMut(Result<PowerSource, String>) + 'static,
-) -> Result<Infallible, String> {
+) -> Result<(), String> {
     let _ = on_change;
     Err("watching the power source is only supported on macOS".to_owned())
 }
@@ -176,13 +171,15 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
-    fn watch_starts_with_the_current_power_source() {
+    fn subscribe_starts_with_the_current_power_source() {
         let (sender, receiver) = std::sync::mpsc::channel();
         // Never returns, so leave it running.
         std::thread::spawn(move || {
-            watch(move |source| {
+            subscribe(move |source| {
                 let _ = sender.send(source);
             })
+            .unwrap();
+            run_loop::run()
         });
 
         let first = receiver

@@ -3,6 +3,7 @@ mod discover;
 mod fetch;
 mod log;
 mod power;
+mod run_loop;
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;

@@ -1,11 +1,13 @@
 //! Fetching periodically while on AC power.
 
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::convert::Infallible;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
 use crate::log::log;
 use crate::power::{self, PowerSource};
+use crate::run_loop;
 
 /// Calls `fetch` every `interval` while on AC power, forever.
 ///
@@ -21,11 +23,19 @@ pub fn run(interval: Duration, mut fetch: impl FnMut() + Send + 'static) -> Stri
     thread::spawn(move || {
         fetch_while_on_ac_power(interval, &mut Notifications(receiver), &mut fetch);
     });
-    let Err(error) = power::watch(move |source| {
+    let Err(error) = watch(sender);
+    error
+}
+
+/// Sends the power source to `sender` now, and each time it changes, forever.
+///
+/// Returns only if it can't subscribe to the notifications.
+fn watch(sender: Sender<Result<PowerSource, String>>) -> Result<Infallible, String> {
+    power::subscribe(move |source| {
         // Only fails if the fetching thread has gone, which only a panic (aborting) could cause.
         let _ = sender.send(source);
-    });
-    error
+    })?;
+    run_loop::run()
 }
 
 /// What waiting for the power source to change came to.
@@ -50,7 +60,7 @@ pub trait PowerChanges {
     fn now(&self) -> SystemTime;
 }
 
-/// Power source changes, as sent by `power::watch` to a channel.
+/// Power source changes, as sent by `watch` to a channel.
 pub struct Notifications(pub Receiver<Result<PowerSource, String>>);
 
 impl PowerChanges for Notifications {
