@@ -3,6 +3,7 @@ mod daemon;
 mod discover;
 mod fetch;
 mod log;
+mod network;
 mod power;
 mod run_loop;
 mod wake;
@@ -135,7 +136,7 @@ fn main() -> ExitCode {
         Command::Daemon { fetch, interval } => {
             let error = daemon::run(interval, move || {
                 // Failures are logged, and the next fetch may go better.
-                fetch.run();
+                fetch.run()
             });
             log!("couldn't watch the power source: {error}");
             ExitCode::FAILURE
