@@ -427,12 +427,12 @@ mod tests {
         events: VecDeque<(Duration, Event)>,
         /// When to close, if not already waiting for an event that'll never come.
         end: Duration,
-        /// How long each fetch takes.
+        /// How long each fetch of the repository takes.
         fetch_time: Duration,
-        /// What comes of each fetch. Any more succeed.
+        /// What comes of each fetch of the repository. Any more succeed.
         outcomes: VecDeque<Outcome>,
-        /// When the daemon fetched only the repositories worth retrying.
-        retries: Vec<Duration>,
+        /// When the daemon fetched another repository, whose fetches succeed instantly.
+        other_fetches: Vec<Duration>,
         /// When the daemon waited, and for how long.
         waits: Vec<(Duration, Option<Duration>)>,
     }
@@ -448,7 +448,7 @@ mod tests {
                 end,
                 fetch_time: Duration::ZERO,
                 outcomes: VecDeque::new(),
-                retries: Vec::new(),
+                other_fetches: Vec::new(),
                 waits: Vec::new(),
             }
         }
@@ -457,23 +457,23 @@ mod tests {
             self.clock.get().duration_since(at(0)).unwrap()
         }
 
-        /// Runs the daemon until the script ends, returning when it fetched every repository.
+        /// Runs the daemon until the script ends, returning when it fetched the repository.
         fn run(&mut self) -> Vec<Duration> {
             let clock = Rc::clone(&self.clock);
             let fetch_time = self.fetch_time;
             let mut outcomes = std::mem::take(&mut self.outcomes);
             let mut fetches = Vec::new();
-            let mut retries = Vec::new();
+            let mut other_fetches = Vec::new();
             fetch_while_on_ac_power(INTERVAL, RETRY_FOR, self, |scope| {
                 let elapsed = clock.get().duration_since(at(0)).unwrap();
-                match scope {
-                    Scope::All => fetches.push(elapsed),
-                    Scope::Retryable => retries.push(elapsed),
+                fetches.push(elapsed);
+                if scope == Scope::All {
+                    other_fetches.push(elapsed);
                 }
                 clock.set(clock.get() + fetch_time);
                 outcomes.pop_front().unwrap_or(Outcome::Succeeded)
             });
-            self.retries = retries;
+            self.other_fetches = other_fetches;
             fetches
         }
 
@@ -538,6 +538,45 @@ mod tests {
         let fetches = events.run();
 
         assert_eq!(fetches, [minutes(0), minutes(20), minutes(40)]);
+    }
+
+    #[test]
+    fn a_slow_fetch_does_not_hold_up_other_repositories() {
+        let mut events = FakeEvents::new(vec![(minutes(0), power(PowerSource::Ac))], minutes(39));
+        events.fetch_time = minutes(5);
+
+        let fetches = events.run();
+
+        assert_eq!(fetches, [minutes(0), minutes(20)]);
+        assert_eq!(events.other_fetches, [minutes(0), minutes(15), minutes(30)]);
+    }
+
+    #[test]
+    fn a_slow_fetch_does_not_hold_up_fetching_other_repositories_on_waking() {
+        let mut events = FakeEvents::new(
+            vec![
+                (minutes(0), power(PowerSource::Ac)),
+                (minutes(2), Event::Woke),
+            ],
+            minutes(9),
+        );
+        events.fetch_time = minutes(5);
+
+        let fetches = events.run();
+
+        // The slow repository is fetched again once its fetch from before the wake completes.
+        assert_eq!(fetches, [minutes(0), minutes(5)]);
+        assert_eq!(events.other_fetches, [minutes(0), minutes(2)]);
+    }
+
+    #[test]
+    fn a_failing_fetch_does_not_hold_up_other_repositories() {
+        let mut events = FakeEvents::new(vec![(minutes(0), power(PowerSource::Ac))], minutes(39));
+        events.outcomes = [Outcome::Retryable; 7].into();
+
+        events.run();
+
+        assert_eq!(events.other_fetches, [minutes(0), minutes(15), minutes(30)]);
     }
 
     #[test]
@@ -756,10 +795,9 @@ mod tests {
         let fetches = events.run();
 
         // The next periodic fetch is an interval after the last retry.
-        assert_eq!(fetches, [minutes(0), minutes(20)]);
         assert_eq!(
-            events.retries,
-            [5, 15, 35, 75, 155, 300].map(Duration::from_secs)
+            fetches,
+            [0, 5, 15, 35, 75, 155, 300, 20 * 60].map(Duration::from_secs)
         );
     }
 
@@ -770,8 +808,7 @@ mod tests {
 
         let fetches = events.run();
 
-        assert_eq!(fetches, [minutes(0)]);
-        assert_eq!(events.retries, [5, 15].map(Duration::from_secs));
+        assert_eq!(fetches, [0, 5, 15].map(Duration::from_secs));
     }
 
     #[test]
@@ -789,7 +826,6 @@ mod tests {
         let fetches = events.run();
 
         assert_eq!(fetches, [minutes(0), minutes(15)]);
-        assert_eq!(events.retries, []);
     }
 
     #[test]
@@ -827,8 +863,7 @@ mod tests {
 
         let fetches = events.run();
 
-        assert_eq!(fetches, [minutes(0)]);
-        assert_eq!(events.retries, [minutes(2)]);
+        assert_eq!(fetches, [minutes(0), minutes(2)]);
         assert_eq!(events.timeouts_within(secs(2)..minutes(2)), [None]);
     }
 

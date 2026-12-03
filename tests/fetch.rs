@@ -266,7 +266,48 @@ exit 1"#,
     ]);
 
     assert_success(&output, "jj-fetch fetch");
-    assert_eq!(env.fake_jj_calls(), [good, flaky.clone(), flaky]);
+    let mut calls = env.fake_jj_calls();
+    calls.sort();
+    assert_eq!(calls, [good, flaky.clone(), flaky]);
+}
+
+#[test]
+fn retries_without_waiting_for_slower_fetches() {
+    let env = Env::new();
+    let search = env.root.join("search");
+    env.repo(&search.join("flaky"), &[]);
+    env.repo(&search.join("slow"), &[]);
+    // Fails to fetch the flaky repository the first time, and doesn't finish fetching the slow one
+    // until the flaky one's retry succeeds, or that's taken too long.
+    let jj = env.fake_jj(
+        r#"case "$2" in
+*flaky)
+    [ -e "$0-failed" ] && { touch "$0-retried"; exit 0; }
+    touch "$0-failed"
+    echo "fatal: unable to access 'https://example.com/': Could not resolve host: example.com"
+    exit 1
+    ;;
+*slow)
+    for _ in $(seq 100); do
+        [ -e "$0-retried" ] && exit 0
+        sleep 0.1
+    done
+    echo "the flaky repository wasn't retried"
+    exit 1
+    ;;
+esac"#,
+    );
+
+    let output = env.jj_fetch(&[
+        "fetch",
+        "--jj",
+        jj.to_str().unwrap(),
+        "--retry-for",
+        "1s",
+        search.to_str().unwrap(),
+    ]);
+
+    assert_success(&output, "jj-fetch fetch");
 }
 
 #[test]
