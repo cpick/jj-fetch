@@ -9,8 +9,8 @@ directories, once or periodically, and whenever you get back to your Mac, while 
 jj-fetch list ~/src            # the repositories that would be fetched
 jj-fetch fetch ~/src           # fetch them all once
 jj-fetch power                 # the current power source, according to IOKit
-jj-fetch daemon ~/src          # fetch every 15 minutes, and on waking, logging in, and
-                               # unlocking, while on AC power
+jj-fetch daemon ~/src          # fetch 15 minutes after each fetch completes, and on waking,
+                               # logging in, and unlocking, while on AC power
 ```
 
 For each repository, `jj-fetch` runs:
@@ -34,12 +34,13 @@ jj --repository <workspace> --ignore-working-copy git fetch --all-remotes
   then 10, 20, and so on, until `--retry-for` (default 5m) has passed since the first failure. Other
   failures, like missing credentials or permissions, aren't retried, and nor are any that `jj-fetch`
   doesn't recognize. The daemon tries all repositories again at its next fetch regardless.
-- **The daemon** fetches every `--interval` (default 15m) while on AC power, but not on battery or
-  UPS power. Instead of checking the power source periodically, it's notified by IOKit
-  (`IOPSCreateLimitedPowerNotification`) when the Mac switches between AC power and battery or UPS
-  power. So, while unplugged, it sets no timers and doesn't wake the CPU at all. When plugged back
-  in, it fetches right away if a fetch is overdue. A fetch already running when the Mac is unplugged
-  is allowed to finish. Fetches that changed nothing aren't logged.
+- **The daemon** fetches `--interval` (default 15m) after the last fetch, including any retries,
+  completed, while on AC power, but not on battery or UPS power. Instead of checking the power
+  source periodically, it's notified by IOKit (`IOPSCreateLimitedPowerNotification`) when the Mac
+  switches between AC power and battery or UPS power. So, while unplugged, it sets no timers and
+  doesn't wake the CPU at all. When plugged back in, it fetches right away if a fetch is overdue. A
+  fetch already running when the Mac is unplugged is allowed to finish. Fetches that changed nothing
+  aren't logged.
 - **Waking, logging in, and unlocking:** while on AC power, the daemon also fetches when the Mac
   wakes from sleep, or when you log in at its console, switch back to your account, or unlock its
   screen, unless it successfully fetched within the last minute. So waking and then unlocking cause

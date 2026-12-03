@@ -27,7 +27,7 @@ let
           type = types.str;
           default = cfg.interval;
           defaultText = lib.literalExpression "config.services.jj-fetch.interval";
-          description = "How often to fetch while on AC power.";
+          description = "How long to wait after a fetch completes before the next, while on AC power.";
         };
 
         maxDepth = mkOption {
@@ -95,7 +95,10 @@ in
       type = types.str;
       default = "15m";
       example = "1h";
-      description = "How often to fetch while on AC power, unless overridden for a user.";
+      description = ''
+        How long to wait after a fetch completes before the next, while on AC power, unless
+        overridden for a user.
+      '';
     };
 
     maxDepth = mkOption {

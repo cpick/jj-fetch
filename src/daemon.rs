@@ -14,8 +14,9 @@ use crate::{console, network, run_loop, wake};
 /// another: long enough that waking and then unlocking cause just one.
 pub const RECENT: Duration = Duration::from_secs(60);
 
-/// Calls `fetch` every `interval`, and when the computer wakes or the user logs in or unlocks it,
-/// while on AC power and online, forever. Retries failures that may pass for up to `retry_for`.
+/// Calls `fetch` `interval` after the last fetch completed, and when the computer wakes or the user
+/// logs in or unlocks it, while on AC power and online, forever. Retries failures that may pass for
+/// up to `retry_for`.
 ///
 /// Rather than checking the power source and network periodically, it waits for macOS to say that
 /// they changed. So off AC power or offline, it sets no timers. Returns only if it can't watch for
@@ -26,7 +27,8 @@ pub fn run(
     mut fetch: impl FnMut(Scope) -> Outcome + Send + 'static,
 ) -> String {
     log!(
-        "fetching every {}, and on waking, logging in, and unlocking, while on AC power",
+        "fetching {} after each fetch completes, and on waking, logging in, and unlocking, while on \
+         AC power",
         humantime::format_duration(interval)
     );
     let (sender, receiver) = mpsc::channel();
@@ -124,8 +126,9 @@ impl Events for Notifications {
     }
 }
 
-/// Calls `fetch` every `interval`, and when the computer wakes or the user logs in or unlocks it,
-/// while `events` last said the computer is on AC power and online, until `events` closes.
+/// Calls `fetch` `interval` after the last fetch completed, and when the computer wakes or the user
+/// logs in or unlocks it, while `events` last said the computer is on AC power and online, until
+/// `events` closes.
 ///
 /// Failures that may pass are retried, with exponential backoff, for up to `retry_for`.
 ///
@@ -231,6 +234,8 @@ pub struct Schedule {
 /// The last fetch of every repository, and any retries since.
 struct LastFetch {
     started: SystemTime,
+    /// When it, or its last retry so far, completed.
+    finished: SystemTime,
     outcome: Outcome,
     backoff: Backoff,
     retry_at: Option<SystemTime>,
@@ -272,7 +277,11 @@ impl Schedule {
         if self.requested {
             return Duration::ZERO;
         }
-        self.since_last_fetch(now)
+        let Some(last) = &self.last_fetch else {
+            return Duration::ZERO;
+        };
+        // An error means the clock went backwards, making the time since unknowable.
+        now.duration_since(last.finished)
             .map_or(Duration::ZERO, |elapsed| {
                 self.interval.saturating_sub(elapsed)
             })
@@ -280,21 +289,18 @@ impl Schedule {
 
     /// Whether a fetch that succeeded started within `RECENT` of `now`.
     pub fn fetched_recently(&self, now: SystemTime) -> bool {
-        self.last_outcome() == Some(Outcome::Succeeded)
-            && self
-                .since_last_fetch(now)
-                .is_some_and(|elapsed| elapsed < RECENT)
+        self.last_fetch.as_ref().is_some_and(|last| {
+            last.outcome == Outcome::Succeeded
+                // An error means the clock went backwards, making the time since unknowable.
+                && now
+                    .duration_since(last.started)
+                    .is_ok_and(|elapsed| elapsed < RECENT)
+        })
     }
 
     /// What came of the last fetch, if there was one.
     pub fn last_outcome(&self) -> Option<Outcome> {
         self.last_fetch.as_ref().map(|last| last.outcome)
-    }
-
-    /// How long before `now` the last fetch started, if there was one, and that's knowable.
-    fn since_last_fetch(&self, now: SystemTime) -> Option<Duration> {
-        // An error means the clock went backwards, making the time since unknowable.
-        now.duration_since(self.last_fetch.as_ref()?.started).ok()
     }
 
     /// Records a fetch, and schedules a retry if that may help.
@@ -313,6 +319,7 @@ impl Schedule {
                 self.requested = false;
                 LastFetch {
                     started,
+                    finished,
                     outcome,
                     backoff: Backoff::new(self.retry_for),
                     retry_at: None,
@@ -320,6 +327,7 @@ impl Schedule {
             }
         };
         let last = self.last_fetch.insert(last);
+        last.finished = finished;
         last.outcome = outcome;
         last.retry_at = if outcome == Outcome::Retryable {
             last.backoff.next_delay(finished).map(|d| finished + d)

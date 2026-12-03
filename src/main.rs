@@ -42,7 +42,7 @@ enum Command {
         #[command(flatten)]
         fetch: FetchArgs,
 
-        /// How often to fetch
+        /// How long to wait after a fetch completes before the next
         #[arg(long, default_value = "15m", value_parser = parse_duration)]
         interval: Duration,
     },
