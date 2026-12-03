@@ -378,6 +378,16 @@ mod tests {
     }
 
     #[test]
+    fn counts_the_interval_from_when_the_last_fetch_completed() {
+        let mut schedule = Schedule::new(INTERVAL, RETRY_FOR);
+        schedule.record_fetch(Scope::All, at(0), at(60), Outcome::Succeeded);
+
+        assert_eq!(schedule.until_due(at(60)), INTERVAL);
+        assert_eq!(schedule.due(at(INTERVAL.as_secs())), None);
+        assert_eq!(schedule.due(at(60 + INTERVAL.as_secs())), Some(Scope::All));
+    }
+
+    #[test]
     fn is_due_after_the_clock_goes_backwards() {
         let mut schedule = Schedule::new(INTERVAL, RETRY_FOR);
         schedule.record_fetch(Scope::All, at(100), at(100), Outcome::Succeeded);
@@ -409,6 +419,8 @@ mod tests {
         events: VecDeque<(Duration, Event)>,
         /// When to close, if not already waiting for an event that'll never come.
         end: Duration,
+        /// How long each fetch takes.
+        fetch_time: Duration,
         /// What comes of each fetch. Any more succeed.
         outcomes: VecDeque<Outcome>,
         /// When the daemon fetched only the repositories worth retrying.
@@ -426,6 +438,7 @@ mod tests {
                 clock: Rc::new(Cell::new(at(0))),
                 events,
                 end,
+                fetch_time: Duration::ZERO,
                 outcomes: VecDeque::new(),
                 retries: Vec::new(),
                 waits: Vec::new(),
@@ -439,6 +452,7 @@ mod tests {
         /// Runs the daemon until the script ends, returning when it fetched every repository.
         fn run(&mut self) -> Vec<Duration> {
             let clock = Rc::clone(&self.clock);
+            let fetch_time = self.fetch_time;
             let mut outcomes = std::mem::take(&mut self.outcomes);
             let mut fetches = Vec::new();
             let mut retries = Vec::new();
@@ -448,6 +462,7 @@ mod tests {
                     Scope::All => fetches.push(elapsed),
                     Scope::Retryable => retries.push(elapsed),
                 }
+                clock.set(clock.get() + fetch_time);
                 outcomes.pop_front().unwrap_or(Outcome::Succeeded)
             });
             self.retries = retries;
@@ -505,6 +520,16 @@ mod tests {
         let fetches = events.run();
 
         assert_eq!(fetches, [minutes(0), minutes(15), minutes(30), minutes(45)]);
+    }
+
+    #[test]
+    fn waits_out_the_interval_after_each_slow_fetch_completes() {
+        let mut events = FakeEvents::new(vec![(minutes(0), power(PowerSource::Ac))], minutes(50));
+        events.fetch_time = minutes(5);
+
+        let fetches = events.run();
+
+        assert_eq!(fetches, [minutes(0), minutes(20), minutes(40)]);
     }
 
     #[test]
@@ -722,8 +747,8 @@ mod tests {
 
         let fetches = events.run();
 
-        // Retrying doesn't put off the next periodic fetch.
-        assert_eq!(fetches, [minutes(0), minutes(15)]);
+        // The next periodic fetch is an interval after the last retry.
+        assert_eq!(fetches, [minutes(0), minutes(20)]);
         assert_eq!(
             events.retries,
             [5, 15, 35, 75, 155, 300].map(Duration::from_secs)
