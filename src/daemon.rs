@@ -508,7 +508,10 @@ mod tests {
         fetch_time: Duration,
         /// What comes of each fetch of the repository. Any more succeed.
         outcomes: VecDeque<Outcome>,
-        /// When the daemon fetched another repository, whose fetches succeed instantly.
+        /// When the repository's remote is updated.
+        updates: Vec<Duration>,
+        /// When the daemon fetched another repository, whose fetches succeed instantly, and whose
+        /// remote is never updated.
         other_fetches: Vec<Duration>,
         /// When the daemon waited, and for how long.
         waits: Vec<(Duration, Option<Duration>)>,
@@ -525,6 +528,7 @@ mod tests {
                 end,
                 fetch_time: Duration::ZERO,
                 outcomes: VecDeque::new(),
+                updates: Vec::new(),
                 other_fetches: Vec::new(),
                 waits: Vec::new(),
             }
@@ -562,6 +566,17 @@ mod tests {
             });
             self.other_fetches = other_fetches;
             fetches
+        }
+
+        /// How long each update waited for the first of `fetches` to follow it.
+        fn delays(&self, fetches: &[Duration]) -> Vec<Duration> {
+            self.updates
+                .iter()
+                .map(|update| {
+                    let fetch = fetches.iter().find(|fetch| *fetch >= update);
+                    *fetch.unwrap_or(&self.end) - *update
+                })
+                .collect()
         }
 
         /// The timeouts of the waits that started within `range`.
@@ -629,6 +644,46 @@ mod tests {
         let fetches = events.run();
 
         assert_eq!(fetches, [minutes(0), minutes(20), minutes(40)]);
+    }
+
+    #[test]
+    fn fetches_updates_to_a_repository_that_is_often_updated_soon() {
+        let mut events = FakeEvents::new(vec![(minutes(0), power(PowerSource::Ac))], minutes(120));
+        events.updates = (1..12).map(|n| minutes(10 * n)).collect();
+
+        let fetches = events.run();
+
+        let delays = events.delays(&fetches);
+        assert!(
+            delays.iter().all(|delay| *delay <= minutes(5)),
+            "{delays:?}"
+        );
+    }
+
+    #[test]
+    fn fetches_a_repository_that_is_rarely_updated_less_often() {
+        let mut events = FakeEvents::new(vec![(minutes(0), power(PowerSource::Ac))], minutes(120));
+        events.updates = (1..12).map(|n| minutes(10 * n)).collect();
+
+        let fetches = events.run();
+
+        assert!(
+            events.other_fetches.len() * 5 < fetches.len(),
+            "{:?} and {fetches:?}",
+            events.other_fetches
+        );
+    }
+
+    #[test]
+    fn fetches_less_and_less_often_without_updates() {
+        let mut events = FakeEvents::new(vec![(minutes(0), power(PowerSource::Ac))], minutes(1200));
+
+        let fetches = events.run();
+
+        let gaps: Vec<_> = fetches.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(gaps.is_sorted(), "{gaps:?}");
+        assert!(gaps[0] < minutes(5), "{gaps:?}");
+        assert!(*gaps.last().unwrap() > minutes(25), "{gaps:?}");
     }
 
     #[test]

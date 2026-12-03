@@ -21,7 +21,8 @@ let
               "/Users/bob/code"
               "/Users/bob/work stuff"
             ];
-            interval = "1h";
+            minInterval = "10m";
+            maxInterval = "1d";
             maxDepth = 5;
           };
         };

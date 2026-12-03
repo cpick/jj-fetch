@@ -46,5 +46,5 @@ def check(user, home, args):
     subprocess.run([*options, "--help"], check=True, capture_output=True, timeout=10)
 
 
-check("alice", "/Users/alice-home", ["--interval", "15m", "--max-depth", "3", "--", "/Users/alice-home/src"])
-check("bob", "/Users/bob", ["--interval", "1h", "--max-depth", "5", "--", "/Users/bob/code", "/Users/bob/work stuff"])
+check("alice", "/Users/alice-home", ["--min-interval", "1m", "--max-interval", "6h", "--max-depth", "3", "--", "/Users/alice-home/src"])
+check("bob", "/Users/bob", ["--min-interval", "10m", "--max-interval", "1d", "--max-depth", "5", "--", "/Users/bob/code", "/Users/bob/work stuff"])
