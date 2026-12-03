@@ -2,6 +2,11 @@
 
 use std::time::{Duration, SystemTime};
 
+use crate::log::log;
+
+/// How long to wait before the first retry. Each further wait is twice as long.
+const FIRST_DELAY: Duration = Duration::from_secs(5);
+
 /// Which repositories to fetch.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scope {
@@ -23,17 +28,40 @@ pub enum Outcome {
 }
 
 /// Spaces out retries exponentially, until it's time to give up.
-pub struct Backoff;
+pub struct Backoff {
+    give_up_after: Duration,
+    first_failure: Option<SystemTime>,
+    delay: Duration,
+}
 
 impl Backoff {
-    /// Gives up `_give_up_after` the first failure.
-    pub fn new(_give_up_after: Duration) -> Self {
-        Backoff
+    /// Gives up `give_up_after` the first failure.
+    pub fn new(give_up_after: Duration) -> Self {
+        Backoff {
+            give_up_after,
+            first_failure: None,
+            delay: FIRST_DELAY,
+        }
     }
 
-    /// How long to wait before retrying after a failure at `_now`, or `None` to give up.
-    pub fn next_delay(&mut self, _now: SystemTime) -> Option<Duration> {
-        None
+    /// How long to wait before retrying after a failure at `now`, or `None` to give up. Logs
+    /// which.
+    pub fn next_delay(&mut self, now: SystemTime) -> Option<Duration> {
+        let first_failure = *self.first_failure.get_or_insert(now);
+        // An error means the clock went backwards. The growing delays still lead to giving up.
+        let elapsed = now.duration_since(first_failure).unwrap_or_default();
+        let left = self.give_up_after.saturating_sub(elapsed);
+        if left.is_zero() {
+            if !self.give_up_after.is_zero() {
+                log!("giving up on retrying");
+            }
+            return None;
+        }
+        // Retry one last time just before giving up.
+        let delay = self.delay.min(left);
+        self.delay = self.delay.saturating_mul(2);
+        log!("retrying in {:.0}s", delay.as_secs_f64());
+        Some(delay)
     }
 }
 

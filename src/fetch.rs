@@ -17,6 +17,69 @@ const TERMINATION_GRACE: Duration = Duration::from_secs(5);
 /// How long to wait for output after a fetch exits, in case it left a process holding the pipe.
 const OUTPUT_GRACE: Duration = Duration::from_secs(2);
 
+/// What `git`, its HTTP library (curl), and `ssh` say, in lowercase, about failures that may pass.
+///
+/// They're specific enough not to match part of a URL or the name of a bookmark.
+const TRANSIENT: &[&str] = &[
+    // Finding and connecting to the server.
+    "could not resolve host",
+    "couldn't resolve host",
+    "temporary failure in name resolution",
+    "failed to connect to",
+    "could not connect to server",
+    "couldn't connect to server",
+    "unable to connect to",
+    "ssh: connect to host",
+    "connection refused",
+    "network is unreachable",
+    "network is down",
+    "no route to host",
+    // Losing the connection.
+    "connection timed out",
+    "operation timed out",
+    "operation too slow",
+    "ssl connection timeout",
+    "connection reset",
+    "connection was reset",
+    "connection closed by",
+    "closed by remote host",
+    "broken pipe",
+    "recv failure",
+    "send failure",
+    "ssl_error_syscall",
+    "unexpected eof while reading",
+    "empty reply from server",
+    "was not closed cleanly",
+    "transfer closed with",
+    "early eof",
+    "unexpected disconnect",
+    "the remote end hung up unexpectedly",
+    // The server being overloaded or broken: HTTP 408, 429, and 5xx.
+    "returned error: 408",
+    "returned error: 429",
+    "returned error: 5",
+    // Another process, like the user's own fetch, using the repository.
+    "another git process seems to be running",
+    ".lock': file exists",
+    // The system being short of processes or memory.
+    "resource temporarily unavailable",
+    "cannot allocate memory",
+];
+
+/// What they say, in lowercase, about failures that won't pass, but that can also make the server
+/// hang up, which would otherwise look transient.
+const PERMANENT: &[&str] = &[
+    "permission denied",
+    "access denied",
+    "authentication failed",
+    "too many authentication failures",
+    "host key verification failed",
+    "repository not found",
+    "returned error: 401",
+    "returned error: 403",
+    "returned error: 404",
+];
+
 /// Runs `jj git fetch` for all remotes of a repository.
 pub struct Fetcher {
     /// The `jj` executable.
@@ -49,8 +112,22 @@ impl std::error::Error for FetchError {}
 
 impl FetchError {
     /// Whether the fetch failed for a reason that may pass, so that it's worth retrying.
+    ///
+    /// Failures that aren't recognized are taken to be permanent.
     pub fn is_transient(&self) -> bool {
-        false
+        match self {
+            // The system is short of processes or memory.
+            FetchError::Spawn(error) | FetchError::Wait(error) => matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory
+            ),
+            FetchError::Exit { output, .. } => {
+                let output = output.to_lowercase();
+                let mentions = |messages: &[&str]| messages.iter().any(|m| output.contains(m));
+                mentions(TRANSIENT) && !mentions(PERMANENT)
+            }
+            FetchError::Timeout { .. } => true,
+        }
     }
 }
 

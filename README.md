@@ -29,6 +29,11 @@ jj --repository <workspace> --ignore-working-copy git fetch --all-remotes
   ask you to run `jj workspace update-stale`.
 - **Concurrency and timeouts:** up to `--jobs` (default 4) repositories are fetched at once, and a
   fetch running longer than `--timeout` (default 5m) is stopped. Git won't prompt for credentials.
+- **Retries:** repositories whose fetches fail for reasons that may pass, like network problems,
+  timeouts, server errors, or another Git process using the repository, are retried after 5 seconds,
+  then 10, 20, and so on, until `--retry-for` (default 5m) has passed since the first failure. Other
+  failures, like missing credentials or permissions, aren't retried, and nor are any that `jj-fetch`
+  doesn't recognize. The daemon tries all repositories again at its next fetch regardless.
 - **The daemon** fetches every `--interval` (default 15m) while on AC power, but not on battery or
   UPS power. Instead of checking the power source periodically, it's notified by IOKit
   (`IOPSCreateLimitedPowerNotification`) when the Mac switches between AC power and battery or UPS
@@ -45,7 +50,7 @@ jj --repository <workspace> --ignore-working-copy git fetch --all-remotes
 - **The network:** while the Mac is offline, the daemon sets no timers and fetches nothing. The
   Network framework (`nw_path_monitor`) notifies it as soon as there's a usable route, like when
   Wi-Fi reconnects after waking, and it then fetches right away if a fetch came due in the meantime,
-  or if the last one failed. A usable route doesn't guarantee that a remote can be reached.
+  or if the last one failed for a reason that may pass. A usable route doesn't guarantee that a remote can be reached.
 
 Run `jj-fetch help <command>` for all options.
 
