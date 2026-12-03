@@ -106,6 +106,25 @@ impl Env {
         bookmarks
     }
 
+    /// Creates a script to stand in for `jj`, which logs its calls for `fake_jj_calls`.
+    fn fake_jj(&self, script: &str) -> PathBuf {
+        let path = self.root.join("fake-jj");
+        let calls = self.root.join("fake-jj-calls");
+        let script = format!(
+            "#!/bin/sh\necho \"$2\" >> '{}'\n{script}\n",
+            calls.display()
+        );
+        fs::write(&path, script).unwrap();
+        self.run("chmod", &self.root, &["+x", path.to_str().unwrap()]);
+        path
+    }
+
+    /// The repository of each call to `fake_jj`'s script, in order.
+    fn fake_jj_calls(&self) -> Vec<PathBuf> {
+        let calls = fs::read_to_string(self.root.join("fake-jj-calls")).unwrap();
+        calls.lines().map(PathBuf::from).collect()
+    }
+
     fn jj_fetch(&self, args: &[&str]) -> Output {
         self.command(env!("CARGO_BIN_EXE_jj-fetch"), &self.root)
             .args(args)
@@ -193,10 +212,8 @@ fn gives_up_on_fetches_that_take_too_long() {
     let env = Env::new();
     let repo = env.root.join("search/repo");
     env.repo(&repo, &[]);
-    // Stands in for `jj`, hanging as a fetch might on an unresponsive network.
-    let slow_jj = env.root.join("slow-jj");
-    fs::write(&slow_jj, "#!/bin/sh\nexec sleep 60\n").unwrap();
-    env.run("chmod", &env.root, &["+x", slow_jj.to_str().unwrap()]);
+    // Hangs as a fetch might on an unresponsive network.
+    let slow_jj = env.fake_jj("exec sleep 60");
 
     let started = std::time::Instant::now();
     let output = env.jj_fetch(&[
@@ -205,6 +222,8 @@ fn gives_up_on_fetches_that_take_too_long() {
         slow_jj.to_str().unwrap(),
         "--timeout",
         "1s",
+        "--retry-for",
+        "0s",
         repo.to_str().unwrap(),
     ]);
 
@@ -216,4 +235,75 @@ fn gives_up_on_fetches_that_take_too_long() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("timed out"), "{stderr}");
+}
+
+#[test]
+fn retries_only_the_repositories_that_failed_transiently() {
+    let env = Env::new();
+    let search = env.root.join("search");
+    let good = search.join("a-good");
+    let flaky = search.join("b-flaky");
+    env.repo(&good, &[]);
+    env.repo(&flaky, &[]);
+    // Fails to fetch the flaky repository the first time.
+    let jj = env.fake_jj(
+        r#"case "$2" in *flaky) ;; *) exit 0 ;; esac
+[ -e "$0-failed" ] && exit 0
+touch "$0-failed"
+echo "fatal: unable to access 'https://example.com/': Could not resolve host: example.com"
+exit 1"#,
+    );
+
+    let output = env.jj_fetch(&[
+        "fetch",
+        "--jj",
+        jj.to_str().unwrap(),
+        "--jobs",
+        "1",
+        "--retry-for",
+        "1s",
+        search.to_str().unwrap(),
+    ]);
+
+    assert_success(&output, "jj-fetch fetch");
+    assert_eq!(env.fake_jj_calls(), [good, flaky.clone(), flaky]);
+}
+
+#[test]
+fn gives_up_retrying_eventually() {
+    let env = Env::new();
+    let repo = env.root.join("search/repo");
+    env.repo(&repo, &[]);
+    let jj =
+        env.fake_jj("echo 'ssh: connect to host example.com port 22: Operation timed out'; exit 1");
+
+    let output = env.jj_fetch(&[
+        "fetch",
+        "--jj",
+        jj.to_str().unwrap(),
+        "--retry-for",
+        "1s",
+        repo.to_str().unwrap(),
+    ]);
+
+    assert!(!output.status.success(), "{output:?}");
+    assert!(env.fake_jj_calls().len() > 1, "{output:?}");
+}
+
+#[test]
+fn fails_fast_without_permission() {
+    let env = Env::new();
+    let repo = env.root.join("search/repo");
+    env.repo(&repo, &[]);
+    let jj = env.fake_jj("echo 'git@example.com: Permission denied (publickey).'; exit 1");
+
+    let output = env.jj_fetch(&[
+        "fetch",
+        "--jj",
+        jj.to_str().unwrap(),
+        repo.to_str().unwrap(),
+    ]);
+
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(env.fake_jj_calls(), [repo]);
 }

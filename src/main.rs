@@ -5,6 +5,7 @@ mod fetch;
 mod log;
 mod network;
 mod power;
+mod retry;
 mod run_loop;
 mod wake;
 
@@ -19,6 +20,7 @@ use clap::{Args, Parser, Subcommand};
 use crate::discover::Discovery;
 use crate::fetch::{Fetcher, indent};
 use crate::log::log;
+use crate::retry::Outcome;
 
 /// Fetch all remotes of every Jujutsu repository in a directory.
 #[derive(Parser)]
@@ -75,6 +77,11 @@ struct FetchArgs {
     /// How long to let a repository's fetch run before stopping it
     #[arg(long, default_value = "5m", value_parser = parse_duration)]
     timeout: Duration,
+
+    /// How long to keep retrying repositories whose fetches fail for reasons that may pass, like
+    /// network problems, or `0s` not to
+    #[arg(long, default_value = "5m", value_parser = humantime::parse_duration)]
+    retry_for: Duration,
 }
 
 /// Parses a positive, human-friendly duration, like `90s` or `1h 30m`.
@@ -134,9 +141,13 @@ fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Fetch(fetch) => exit_code(fetch.run()),
         Command::Daemon { fetch, interval } => {
-            let error = daemon::run(interval, move || {
+            let error = daemon::run(interval, fetch.retry_for, move |_scope| {
                 // Failures are logged, and the next fetch may go better.
-                fetch.run()
+                if fetch.run() {
+                    Outcome::Succeeded
+                } else {
+                    Outcome::Failed
+                }
             });
             log!("couldn't watch for events: {error}");
             ExitCode::FAILURE

@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::log::log;
 use crate::power::{self, PowerSource};
+use crate::retry::{Outcome, Scope};
 use crate::{console, network, run_loop, wake};
 
 /// How recently a fetch must have started for waking, logging in, or unlocking not to cause
@@ -19,7 +20,11 @@ pub const RECENT: Duration = Duration::from_secs(60);
 /// Rather than checking the power source and network periodically, it waits for macOS to say that
 /// they changed. So off AC power or offline, it sets no timers. Returns only if it can't watch for
 /// events.
-pub fn run(interval: Duration, mut fetch: impl FnMut() -> bool + Send + 'static) -> String {
+pub fn run(
+    interval: Duration,
+    retry_for: Duration,
+    mut fetch: impl FnMut(Scope) -> Outcome + Send + 'static,
+) -> String {
     log!(
         "fetching every {}, and on waking, logging in, and unlocking, while on AC power",
         humantime::format_duration(interval)
@@ -27,7 +32,12 @@ pub fn run(interval: Duration, mut fetch: impl FnMut() -> bool + Send + 'static)
     let (sender, receiver) = mpsc::channel();
     // Fetch on another thread, leaving this one to wait in its run loop for notifications.
     thread::spawn(move || {
-        fetch_while_on_ac_power(interval, &mut Notifications(receiver), &mut fetch);
+        fetch_while_on_ac_power(
+            interval,
+            retry_for,
+            &mut Notifications(receiver),
+            &mut fetch,
+        );
     });
     let Err(error) = watch(sender);
     error
@@ -125,8 +135,9 @@ impl Events for Notifications {
 /// until something changes.
 pub fn fetch_while_on_ac_power(
     interval: Duration,
+    _retry_for: Duration,
     events: &mut impl Events,
-    mut fetch: impl FnMut() -> bool,
+    mut fetch: impl FnMut(Scope) -> Outcome,
 ) {
     let mut schedule = Schedule::new(interval);
     let mut source = None;
@@ -136,7 +147,7 @@ pub fn fetch_while_on_ac_power(
         let timeout = if source == Some(Ok(PowerSource::Ac)) && online == Some(true) {
             let now = events.now();
             if schedule.is_due(now) {
-                let succeeded = fetch();
+                let succeeded = fetch(Scope::All) == Outcome::Succeeded;
                 schedule.record_fetch(now, succeeded);
                 continue;
             }
@@ -289,6 +300,7 @@ mod tests {
     use super::*;
 
     const INTERVAL: Duration = Duration::from_secs(15 * 60);
+    const RETRY_FOR: Duration = Duration::from_secs(5 * 60);
 
     fn at(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + secs)
@@ -346,8 +358,10 @@ mod tests {
         events: VecDeque<(Duration, Event)>,
         /// When to close, if not already waiting for an event that'll never come.
         end: Duration,
-        /// Whether each fetch succeeds. Any more do.
-        outcomes: VecDeque<bool>,
+        /// What comes of each fetch. Any more succeed.
+        outcomes: VecDeque<Outcome>,
+        /// When the daemon fetched only the repositories worth retrying.
+        retries: Vec<Duration>,
         /// When the daemon waited, and for how long.
         waits: Vec<(Duration, Option<Duration>)>,
     }
@@ -362,6 +376,7 @@ mod tests {
                 events,
                 end,
                 outcomes: VecDeque::new(),
+                retries: Vec::new(),
                 waits: Vec::new(),
             }
         }
@@ -370,15 +385,21 @@ mod tests {
             self.clock.get().duration_since(at(0)).unwrap()
         }
 
-        /// Runs the daemon until the script ends, returning when it fetched.
+        /// Runs the daemon until the script ends, returning when it fetched every repository.
         fn run(&mut self) -> Vec<Duration> {
             let clock = Rc::clone(&self.clock);
             let mut outcomes = std::mem::take(&mut self.outcomes);
             let mut fetches = Vec::new();
-            fetch_while_on_ac_power(INTERVAL, self, || {
-                fetches.push(clock.get().duration_since(at(0)).unwrap());
-                outcomes.pop_front().unwrap_or(true)
+            let mut retries = Vec::new();
+            fetch_while_on_ac_power(INTERVAL, RETRY_FOR, self, |scope| {
+                let elapsed = clock.get().duration_since(at(0)).unwrap();
+                match scope {
+                    Scope::All => fetches.push(elapsed),
+                    Scope::Retryable => retries.push(elapsed),
+                }
+                outcomes.pop_front().unwrap_or(Outcome::Succeeded)
             });
+            self.retries = retries;
             fetches
         }
 
@@ -636,11 +657,95 @@ mod tests {
             ],
             minutes(10),
         );
-        events.outcomes = [true, false].into();
+        events.outcomes = [Outcome::Succeeded, Outcome::Retryable].into();
 
         let fetches = events.run();
 
         assert_eq!(fetches, [minutes(0), minutes(5), minutes(5) + secs(3)]);
+    }
+
+    #[test]
+    fn retries_with_exponential_backoff_until_giving_up() {
+        let mut events = FakeEvents::new(vec![(minutes(0), power(PowerSource::Ac))], minutes(20));
+        events.outcomes = [Outcome::Retryable; 7].into();
+
+        let fetches = events.run();
+
+        // Retrying doesn't put off the next periodic fetch.
+        assert_eq!(fetches, [minutes(0), minutes(15)]);
+        assert_eq!(
+            events.retries,
+            [5, 15, 35, 75, 155, 300].map(Duration::from_secs)
+        );
+    }
+
+    #[test]
+    fn stops_retrying_after_succeeding() {
+        let mut events = FakeEvents::new(vec![(minutes(0), power(PowerSource::Ac))], minutes(10));
+        events.outcomes = [Outcome::Retryable, Outcome::Retryable].into();
+
+        let fetches = events.run();
+
+        assert_eq!(fetches, [minutes(0)]);
+        assert_eq!(events.retries, [5, 15].map(Duration::from_secs));
+    }
+
+    #[test]
+    fn does_not_retry_failures_that_will_not_pass() {
+        let mut events = FakeEvents::new(
+            vec![
+                (minutes(0), power(PowerSource::Ac)),
+                (minutes(5), Event::Network(false)),
+                (minutes(6), Event::Network(true)),
+            ],
+            minutes(20),
+        );
+        events.outcomes = [Outcome::Failed].into();
+
+        let fetches = events.run();
+
+        assert_eq!(fetches, [minutes(0), minutes(15)]);
+        assert_eq!(events.retries, []);
+    }
+
+    #[test]
+    fn fetches_on_unlocking_soon_after_a_failure_that_will_not_pass() {
+        let secs = Duration::from_secs;
+        let mut events = FakeEvents::new(
+            vec![
+                (minutes(0), power(PowerSource::Ac)),
+                (minutes(0), console(false)),
+                (minutes(5), Event::Woke),
+                // Unlocks the keychain, too, which may have the missing credentials.
+                (minutes(5) + secs(3), console(true)),
+            ],
+            minutes(10),
+        );
+        events.outcomes = [Outcome::Succeeded, Outcome::Failed].into();
+
+        let fetches = events.run();
+
+        assert_eq!(fetches, [minutes(0), minutes(5), minutes(5) + secs(3)]);
+    }
+
+    #[test]
+    fn does_not_retry_or_set_a_timer_off_ac_power() {
+        let secs = Duration::from_secs;
+        let mut events = FakeEvents::new(
+            vec![
+                (minutes(0), power(PowerSource::Ac)),
+                (secs(2), power(PowerSource::Battery)),
+                (minutes(2), power(PowerSource::Ac)),
+            ],
+            minutes(10),
+        );
+        events.outcomes = [Outcome::Retryable].into();
+
+        let fetches = events.run();
+
+        assert_eq!(fetches, [minutes(0)]);
+        assert_eq!(events.retries, [minutes(2)]);
+        assert_eq!(events.timeouts_within(secs(2)..minutes(2)), [None]);
     }
 
     #[test]

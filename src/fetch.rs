@@ -47,6 +47,13 @@ impl fmt::Display for FetchError {
 
 impl std::error::Error for FetchError {}
 
+impl FetchError {
+    /// Whether the fetch failed for a reason that may pass, so that it's worth retrying.
+    pub fn is_transient(&self) -> bool {
+        false
+    }
+}
+
 /// Formats command output to follow a log message, one indented line per line of output.
 pub fn indent(output: &str) -> String {
     output
@@ -166,5 +173,109 @@ fn signal_group(child: &Child, signal: libc::c_int) {
     // the child hasn't been reaped.
     unsafe {
         libc::kill(-group, signal);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::process::ExitStatusExt;
+
+    use super::*;
+
+    /// An error from a `jj` that exited unsuccessfully after printing `output`.
+    fn exit(output: &str) -> FetchError {
+        FetchError::Exit {
+            status: ExitStatus::from_raw(1 << 8),
+            output: format!("Fetching from Git remotes: origin\n{output}\n"),
+        }
+    }
+
+    /// What `jj` prints when `ssh` fails, whatever the reason.
+    fn ssh(reason: &str) -> String {
+        format!(
+            "git: {reason}        git: \n\
+             Error: Git process failed: External git program failed:\n\
+             fatal: Could not read from remote repository.\n\n\
+             Please make sure you have the correct access rights\n\
+             and the repository exists.\n"
+        )
+    }
+
+    #[test]
+    fn connection_and_server_failures_are_transient() {
+        for output in [
+            "fatal: unable to access 'https://example.com/x.git/': Failed to connect to \
+             example.com:443 after 75008 ms: Could not connect to server",
+            "fatal: unable to access 'https://example.com/x.git/': Could not resolve host: \
+             example.com",
+            "fatal: unable to access 'https://example.com/x.git/': The requested URL returned \
+             error: 503",
+            "fatal: unable to access 'https://example.com/x.git/': The requested URL returned \
+             error: 429",
+            "error: RPC failed; curl 56 Recv failure: Connection reset by peer\n\
+             fatal: early EOF",
+            "fatal: unable to connect to example.com:\n\
+             example.com[0: 192.0.2.1]: errno=Connection refused",
+            &ssh("ssh: connect to host example.com port 22: Network is unreachable"),
+            &ssh("ssh: connect to host example.com port 22: Operation timed out"),
+            &ssh(
+                "ssh: Could not resolve hostname example.com: nodename nor servname provided, or \
+                 not known",
+            ),
+            &ssh("kex_exchange_identification: Connection closed by remote host"),
+        ] {
+            assert!(exit(output).is_transient(), "{output}");
+        }
+    }
+
+    #[test]
+    fn contention_with_another_git_process_is_transient() {
+        let error = exit(
+            "fatal: Unable to create '/repo/.git/packed-refs.lock': File exists.\n\n\
+             Another git process seems to be running in this repository",
+        );
+
+        assert!(error.is_transient());
+    }
+
+    #[test]
+    fn timing_out_is_transient() {
+        let error = FetchError::Timeout {
+            output: String::new(),
+        };
+
+        assert!(error.is_transient());
+    }
+
+    #[test]
+    fn authentication_permission_and_configuration_failures_are_not_transient() {
+        for output in [
+            "fatal: could not read Username for 'https://example.com': terminal prompts disabled",
+            "fatal: Authentication failed for 'https://example.com/x.git/'",
+            "fatal: unable to access 'https://example.com/x.git/': The requested URL returned \
+             error: 403",
+            "fatal: unable to access 'https://example.com/x.git/': SSL certificate problem: \
+             certificate has expired",
+            "remote: Repository not found.\n\
+             fatal: repository 'https://example.com/x.git/' not found",
+            "Error: Could not find repository at '/missing.git'",
+            &ssh("git@example.com: Permission denied (publickey)."),
+            &ssh("Host key verification failed."),
+            // The server hangs up because of the failure to authenticate.
+            &ssh(
+                "Received disconnect from 192.0.2.1 port 22:2: Too many authentication failures\n\
+                 Connection closed by 192.0.2.1 port 22",
+            ),
+            "Error: something never seen before",
+        ] {
+            assert!(!exit(output).is_transient(), "{output}");
+        }
+    }
+
+    #[test]
+    fn a_missing_jj_is_not_transient() {
+        let error = FetchError::Spawn(io::Error::from(io::ErrorKind::NotFound));
+
+        assert!(!error.is_transient());
     }
 }
