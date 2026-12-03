@@ -33,7 +33,7 @@ enum Command {
     /// Fetch all remotes of every repository once
     Fetch(FetchArgs),
     /// Fetch all remotes of every repository periodically, and on waking, logging in, and
-    /// unlocking, while on AC power
+    /// unlocking, while on AC power and online
     Daemon {
         #[command(flatten)]
         fetch: FetchArgs,
@@ -138,7 +138,7 @@ fn main() -> ExitCode {
                 // Failures are logged, and the next fetch may go better.
                 fetch.run()
             });
-            log!("couldn't watch the power source: {error}");
+            log!("couldn't watch for events: {error}");
             ExitCode::FAILURE
         }
         Command::Power => match power::current() {

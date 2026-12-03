@@ -7,18 +7,18 @@ use std::time::{Duration, SystemTime};
 
 use crate::log::log;
 use crate::power::{self, PowerSource};
-use crate::{console, run_loop, wake};
+use crate::{console, network, run_loop, wake};
 
-/// How long to wait to fetch after the computer wakes, or the user logs in or unlocks it: long
-/// enough for the network to come back after waking, and for waking and then unlocking to cause
-/// just one fetch.
-pub const SETTLE: Duration = Duration::from_secs(10);
+/// How recently a fetch must have started for waking, logging in, or unlocking not to cause
+/// another: long enough that waking and then unlocking cause just one.
+pub const RECENT: Duration = Duration::from_secs(60);
 
-/// Calls `fetch` every `interval`, and soon after the computer wakes or the user logs in or
-/// unlocks it, while on AC power, forever.
+/// Calls `fetch`, which returns whether it succeeded, every `interval`, and when the computer
+/// wakes or the user logs in or unlocks it, while on AC power and online, forever.
 ///
-/// Rather than checking the power source periodically, it waits for IOKit to say that it changed.
-/// So off AC power, nothing wakes the CPU. Returns only if it can't watch for events.
+/// Rather than checking the power source and network periodically, it waits for macOS to say that
+/// they changed. So off AC power or offline, it sets no timers. Returns only if it can't watch for
+/// events.
 pub fn run(interval: Duration, mut fetch: impl FnMut() -> bool + Send + 'static) -> String {
     log!(
         "fetching every {}, and on waking, logging in, and unlocking, while on AC power",
@@ -33,7 +33,7 @@ pub fn run(interval: Duration, mut fetch: impl FnMut() -> bool + Send + 'static)
     error
 }
 
-/// Sends events to `sender`, starting with the current power source and console, forever.
+/// Sends events to `sender`, starting with the current power source, console, and network, forever.
 ///
 /// Returns only if it can't subscribe to the notifications.
 fn watch(sender: Sender<Event>) -> Result<Infallible, String> {
@@ -46,6 +46,10 @@ fn watch(sender: Sender<Event>) -> Result<Infallible, String> {
     let console_sender = sender.clone();
     console::subscribe(move |active| {
         let _ = console_sender.send(Event::Console(active));
+    })?;
+    let network_sender = sender.clone();
+    network::subscribe(move |online| {
+        let _ = network_sender.send(Event::Network(online));
     })?;
     wake::subscribe(move || {
         let _ = sender.send(Event::Woke);
@@ -110,11 +114,15 @@ impl Events for Notifications {
     }
 }
 
-/// Calls `fetch` every `interval`, and `SETTLE` after the computer wakes or the user logs in or
-/// unlocks it, while `events` last said the computer is on AC power, until `events` closes.
+/// Calls `fetch`, which returns whether it succeeded, every `interval`, and when the computer wakes
+/// or the user logs in or unlocks it, while `events` last said the computer is on AC power and
+/// online, until `events` closes.
 ///
-/// Off AC power, it waits for an event without a timeout, so nothing wakes the CPU until the
-/// computer is plugged in.
+/// A fetch that comes due while offline starts as soon as there's a connection, as does another
+/// try at one that failed before the connection was lost.
+///
+/// Off AC power or offline, it waits for an event without a timeout, so it doesn't wake the CPU
+/// until something changes.
 pub fn fetch_while_on_ac_power(
     interval: Duration,
     events: &mut impl Events,
@@ -123,12 +131,13 @@ pub fn fetch_while_on_ac_power(
     let mut schedule = Schedule::new(interval);
     let mut source = None;
     let mut console = None;
+    let mut online = None;
     loop {
-        let timeout = if source == Some(Ok(PowerSource::Ac)) {
+        let timeout = if source == Some(Ok(PowerSource::Ac)) && online == Some(true) {
             let now = events.now();
             if schedule.is_due(now) {
-                schedule.record_fetch(now, true);
-                fetch();
+                let succeeded = fetch();
+                schedule.record_fetch(now, succeeded);
                 continue;
             }
             Some(schedule.until_due(now))
@@ -136,7 +145,7 @@ pub fn fetch_while_on_ac_power(
             None
         };
 
-        let fetch_soon_because = match events.wait(timeout) {
+        let fetch_because = match events.wait(timeout) {
             Wait::Event(Event::Power(new_source)) => {
                 if source.as_ref() != Some(&new_source) {
                     match &new_source {
@@ -153,7 +162,9 @@ pub fn fetch_while_on_ac_power(
                 source = Some(new_source);
                 None
             }
-            Wait::Event(Event::Woke) => Some("woke from sleep"),
+            Wait::Event(Event::Woke) => {
+                (!schedule.fetched_recently(events.now())).then_some("woke from sleep")
+            }
             Wait::Event(Event::Console(new_console)) => {
                 // Only a change known to be from inactive to active counts.
                 let returned = console == Some(Ok(false)) && new_console == Ok(true);
@@ -163,19 +174,34 @@ pub fn fetch_while_on_ac_power(
                     log!("couldn't read the console's users: {error}");
                 }
                 console = Some(new_console);
-                returned.then_some("logged in or unlocked")
+                (returned && !schedule.fetched_recently(events.now()))
+                    .then_some("logged in or unlocked")
             }
-            Wait::Event(Event::Network(_)) | Wait::TimedOut => None,
+            Wait::Event(Event::Network(new_online)) => {
+                let reconnected = online == Some(false) && new_online;
+                if reconnected {
+                    log!("online");
+                } else if !new_online && online != Some(false) {
+                    log!("offline: not fetching until online");
+                }
+                online = Some(new_online);
+                // The fetch may have failed for want of the connection, as when it started on
+                // waking, before macOS noticed that the connection had gone.
+                (reconnected && schedule.last_fetch_failed()).then_some("the last fetch failed")
+            }
+            Wait::TimedOut => None,
             Wait::Closed => return,
         };
-        if let Some(reason) = fetch_soon_because
+        if let Some(reason) = fetch_because
             && source == Some(Ok(PowerSource::Ac))
-            && schedule.request_fetch(events.now() + SETTLE)
+            && schedule.request_fetch()
         {
-            log!(
-                "{reason}: fetching in {}",
-                humantime::format_duration(SETTLE)
-            );
+            let when = if online == Some(true) {
+                ""
+            } else {
+                " once online"
+            };
+            log!("{reason}: fetching{when}");
         }
     }
 }
@@ -183,9 +209,14 @@ pub fn fetch_while_on_ac_power(
 /// Tracks when fetches are due.
 pub struct Schedule {
     interval: Duration,
-    last_fetch: Option<SystemTime>,
-    /// When a fetch was asked for, unless one starts sooner.
-    requested: Option<SystemTime>,
+    last_fetch: Option<LastFetch>,
+    /// Whether a fetch was asked for since the last one.
+    requested: bool,
+}
+
+struct LastFetch {
+    started: SystemTime,
+    succeeded: bool,
 }
 
 impl Schedule {
@@ -193,7 +224,7 @@ impl Schedule {
         Schedule {
             interval,
             last_fetch: None,
-            requested: None,
+            requested: false,
         }
     }
 
@@ -204,39 +235,48 @@ impl Schedule {
 
     /// How long until a fetch is due, from `now`.
     pub fn until_due(&self, now: SystemTime) -> Duration {
-        let periodic = match self.last_fetch {
-            None => Duration::ZERO,
-            // An error means the clock went backwards, making the time since unknowable.
-            Some(last_fetch) => now
-                .duration_since(last_fetch)
-                .map_or(Duration::ZERO, |elapsed| {
-                    self.interval.saturating_sub(elapsed)
-                }),
-        };
-        let requested = self.requested.map_or(Duration::MAX, |requested| {
-            requested.duration_since(now).unwrap_or(Duration::ZERO)
-        });
-        periodic.min(requested)
-    }
-
-    /// Records that a fetch started at `at`, which satisfies any request.
-    pub fn record_fetch(&mut self, at: SystemTime, _succeeded: bool) {
-        self.last_fetch = Some(at);
-        self.requested = None;
-    }
-
-    /// Asks for a fetch at `at`, unless one is already asked for. Returns whether it wasn't.
-    pub fn request_fetch(&mut self, at: SystemTime) -> bool {
-        let first = self.requested.is_none();
-        if first {
-            self.requested = Some(at);
+        if self.requested {
+            return Duration::ZERO;
         }
-        first
+        self.since_last_fetch(now)
+            .map_or(Duration::ZERO, |elapsed| {
+                self.interval.saturating_sub(elapsed)
+            })
+    }
+
+    /// Whether a fetch that succeeded started within `RECENT` of `now`.
+    pub fn fetched_recently(&self, now: SystemTime) -> bool {
+        !self.last_fetch_failed()
+            && self
+                .since_last_fetch(now)
+                .is_some_and(|elapsed| elapsed < RECENT)
+    }
+
+    /// Whether there was a fetch, and the last one failed.
+    pub fn last_fetch_failed(&self) -> bool {
+        self.last_fetch.as_ref().is_some_and(|last| !last.succeeded)
+    }
+
+    /// How long before `now` the last fetch started, if there was one, and that's knowable.
+    fn since_last_fetch(&self, now: SystemTime) -> Option<Duration> {
+        // An error means the clock went backwards, making the time since unknowable.
+        now.duration_since(self.last_fetch.as_ref()?.started).ok()
+    }
+
+    /// Records a fetch that started at `started`, which satisfies any request.
+    pub fn record_fetch(&mut self, started: SystemTime, succeeded: bool) {
+        self.last_fetch = Some(LastFetch { started, succeeded });
+        self.requested = false;
+    }
+
+    /// Asks for a fetch right away, unless one is already asked for. Returns whether it wasn't.
+    pub fn request_fetch(&mut self) -> bool {
+        !std::mem::replace(&mut self.requested, true)
     }
 
     /// Forgets any fetch asked for.
     pub fn cancel_request(&mut self) {
-        self.requested = None;
+        self.requested = false;
     }
 }
 

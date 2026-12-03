@@ -35,13 +35,17 @@ jj --repository <workspace> --ignore-working-copy git fetch --all-remotes
   power. So, while unplugged, it sets no timers and doesn't wake the CPU at all. When plugged back
   in, it fetches right away if a fetch is overdue. A fetch already running when the Mac is unplugged
   is allowed to finish. Fetches that changed nothing aren't logged.
-- **Waking, logging in, and unlocking:** while on AC power, the daemon also fetches 10 seconds
-  after the Mac wakes from sleep, or after you log in at its console, switch back to your account,
-  or unlock its screen. The delay gives the network time to come back after waking, and makes
-  waking and then unlocking cause a single fetch. The next periodic fetch is an interval later.
+- **Waking, logging in, and unlocking:** while on AC power, the daemon also fetches when the Mac
+  wakes from sleep, or when you log in at its console, switch back to your account, or unlock its
+  screen, unless it successfully fetched within the last minute. So waking and then unlocking cause
+  a single fetch. The next periodic fetch is an interval later.
   IOKit reports all of these, even to a daemon that isn't running in your login session: waking
   through `IORegisterForSystemPower`, which ignores the "dark wakes" of Power Nap, and logging in
   and unlocking through changes to the console's login sessions (`IOConsoleUsers`).
+- **The network:** while the Mac is offline, the daemon sets no timers and fetches nothing. The
+  Network framework (`nw_path_monitor`) notifies it as soon as there's a usable route, like when
+  Wi-Fi reconnects after waking, and it then fetches right away if a fetch came due in the meantime,
+  or if the last one failed. A usable route doesn't guarantee that a remote can be reached.
 
 Run `jj-fetch help <command>` for all options.
 
