@@ -23,11 +23,24 @@ let
           description = "Directories to search for Jujutsu repositories to fetch.";
         };
 
-        interval = mkOption {
+        minInterval = mkOption {
           type = types.str;
-          default = cfg.interval;
-          defaultText = lib.literalExpression "config.services.jj-fetch.interval";
-          description = "How long to wait after a repository's fetch completes before its next, while on AC power.";
+          default = cfg.minInterval;
+          defaultText = lib.literalExpression "config.services.jj-fetch.minInterval";
+          description = ''
+            How long to wait, at least, after a repository's fetch completes before its next, while
+            on AC power.
+          '';
+        };
+
+        maxInterval = mkOption {
+          type = types.str;
+          default = cfg.maxInterval;
+          defaultText = lib.literalExpression "config.services.jj-fetch.maxInterval";
+          description = ''
+            How long to wait, at most, after a repository's fetch completes before its next, while
+            on AC power, however rarely it's updated.
+          '';
         };
 
         maxDepth = mkOption {
@@ -91,13 +104,23 @@ in
       extraDescription = "Jujutsu runs `git` to fetch.";
     };
 
-    interval = mkOption {
+    minInterval = mkOption {
       type = types.str;
-      default = "15m";
-      example = "1h";
+      default = "1m";
+      example = "10m";
       description = ''
-        How long to wait after a repository's fetch completes before its next, while on AC power,
-        unless overridden for a user.
+        How long to wait, at least, after a repository's fetch completes before its next, while on
+        AC power, unless overridden for a user.
+      '';
+    };
+
+    maxInterval = mkOption {
+      type = types.str;
+      default = "6h";
+      example = "1d";
+      description = ''
+        How long to wait, at most, after a repository's fetch completes before its next, while on AC
+        power, however rarely it's updated, unless overridden for a user.
       '';
     };
 
@@ -118,7 +141,7 @@ in
           alice.directories = [ "/Users/alice/src" ];
           bob = {
             directories = [ "/Users/bob/code" ];
-            interval = "1h";
+            minInterval = "10m";
           };
         }
       '';
@@ -138,8 +161,10 @@ in
             "daemon"
             "--jj"
             (lib.getExe cfg.jujutsuPackage)
-            "--interval"
-            userCfg.interval
+            "--min-interval"
+            userCfg.minInterval
+            "--max-interval"
+            userCfg.maxInterval
             "--max-depth"
             (toString userCfg.maxDepth)
           ]

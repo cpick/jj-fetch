@@ -9,7 +9,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// How often to check whether a fetch has finished.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -17,6 +17,15 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const TERMINATION_GRACE: Duration = Duration::from_secs(5);
 /// How long to wait for output after a fetch exits, in case it left a process holding the pipe.
 const OUTPUT_GRACE: Duration = Duration::from_secs(2);
+
+/// How many of a repository's latest updates to report.
+const MAX_UPDATES: usize = 10;
+/// Prints when each of a repository's operations, except the root, ended, and its description.
+const OPERATION_TEMPLATE: &str =
+    r#"if(!root, self.time().end().format("%s") ++ " " ++ description.first_line() ++ "\n")"#;
+/// How the descriptions start of operations that fetched something. Fetches that change nothing
+/// aren't recorded as operations.
+const FETCH_DESCRIPTION: &str = "fetch from git remote";
 
 /// What `git`, its HTTP library (curl), and `ssh` say, in lowercase, about failures that may pass.
 ///
@@ -166,26 +175,30 @@ impl Fetcher {
             .job_freed
             .wait_while(free_jobs, |free| *free == 0)
             .unwrap() -= 1;
-        let result = self.run_jj(workspace);
+        let result = self.run_jj(workspace, &["git", "fetch", "--all-remotes"]);
         *self.free_jobs.lock().unwrap() += 1;
         self.job_freed.notify_one();
         result
     }
 
-    fn run_jj(&self, workspace: &Path) -> Result<String, FetchError> {
+    /// When fetches of the repository with a workspace at `workspace`, whether by `jj-fetch` or the
+    /// user, last found updates, latest first, according to its operation log.
+    ///
+    /// Its creation counts as one, since it may not have been fetched since.
+    pub fn updates(&self, workspace: &Path) -> Result<Vec<SystemTime>, FetchError> {
+        let args = ["op", "log", "--no-graph", "--template", OPERATION_TEMPLATE];
+        Ok(parse_updates(&self.run_jj(workspace, &args)?))
+    }
+
+    /// Runs `jj` with `args`, returning its output.
+    fn run_jj(&self, workspace: &Path, args: &[&str]) -> Result<String, FetchError> {
         let (reader, writer) = io::pipe().map_err(FetchError::Spawn)?;
         let mut command = Command::new(&self.jj);
         command
             .arg("--repository")
             .arg(workspace)
-            .args([
-                "--ignore-working-copy",
-                "--no-pager",
-                "--color=never",
-                "git",
-                "fetch",
-                "--all-remotes",
-            ])
+            .args(["--ignore-working-copy", "--no-pager", "--color=never"])
+            .args(args)
             // Fail rather than wait for credentials that nobody is there to type.
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
@@ -217,6 +230,28 @@ impl Fetcher {
             thread::sleep(POLL_INTERVAL);
         }
     }
+}
+
+/// Finds updates in operations printed by `OPERATION_TEMPLATE`, skipping anything else, like warnings.
+fn parse_updates(operations: &str) -> Vec<SystemTime> {
+    let mut operations = operations
+        .lines()
+        .filter_map(|line| {
+            let (time, description) = line.split_once(' ')?;
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(time.parse().ok()?);
+            Some((time, description))
+        })
+        .peekable();
+    let mut updates = Vec::new();
+    while updates.len() < MAX_UPDATES
+        && let Some((time, description)) = operations.next()
+    {
+        let is_creation = operations.peek().is_none();
+        if is_creation || description.starts_with(FETCH_DESCRIPTION) {
+            updates.push(time);
+        }
+    }
+    updates
 }
 
 fn read_in_background(mut reader: io::PipeReader) -> Receiver<Vec<u8>> {
@@ -265,7 +300,53 @@ fn signal_group(child: &Child, signal: libc::c_int) {
 mod tests {
     use std::os::unix::process::ExitStatusExt;
 
+    use tempfile::TempDir;
+
     use super::*;
+
+    fn run(cwd: &Path, program: &str, args: &[&str]) {
+        let output = Command::new(program)
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{program} {args:?}: {output:?}");
+    }
+
+    #[test]
+    fn finds_updates_in_the_operation_log() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
+        let commit = ["commit", "--quiet", "--allow-empty", "--message=test"];
+        run(root, "git", &["init", "--quiet", "remote"]);
+        run(
+            &root.join("remote"),
+            "git",
+            &[&identity[..], &commit].concat(),
+        );
+        run(root, "jj", &["git", "init", "repo"]);
+        let repo = root.join("repo");
+        run(
+            &repo,
+            "jj",
+            &["git", "remote", "add", "origin", "../remote"],
+        );
+        let fetcher = Fetcher::new("jj".into(), Duration::from_secs(60), NonZeroUsize::MIN);
+
+        let created = fetcher.updates(&repo).unwrap();
+        fetcher.fetch(&repo).unwrap();
+        let fetched = fetcher.updates(&repo).unwrap();
+        // There's nothing new to fetch.
+        fetcher.fetch(&repo).unwrap();
+        let unchanged = fetcher.updates(&repo).unwrap();
+
+        assert_eq!(created.len(), 1, "{created:?}");
+        assert_eq!(fetched.len(), 2, "{fetched:?}");
+        assert_eq!(fetched[1], created[0]);
+        assert!(fetched[0].elapsed().unwrap_or_default() < Duration::from_secs(60));
+        assert_eq!(unchanged, fetched);
+    }
 
     /// An error from a `jj` that exited unsuccessfully after printing `output`.
     fn exit(output: &str) -> FetchError {
@@ -284,6 +365,34 @@ mod tests {
              Please make sure you have the correct access rights\n\
              and the repository exists.\n"
         )
+    }
+
+    #[test]
+    fn updates_are_fetches_and_the_creation_of_the_repository() {
+        let updates = parse_updates(
+            "Warning: something odd\n\
+             500 snapshot working copy\n\
+             400 fetch from git remote(s) origin\n\
+             300 \n\
+             200 fetch from git remote into empty repo\n\
+             100 add workspace 'default'\n",
+        );
+
+        let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        assert_eq!(updates, [at(400), at(200), at(100)]);
+    }
+
+    #[test]
+    fn only_the_latest_updates_are_reported() {
+        let operations: String = (0..100)
+            .rev()
+            .map(|n| format!("{n} fetch from git remote(s) origin\n"))
+            .collect();
+
+        let updates = parse_updates(&operations);
+
+        assert_eq!(updates.len(), MAX_UPDATES);
+        assert_eq!(updates[0], SystemTime::UNIX_EPOCH + Duration::from_secs(99));
     }
 
     #[test]

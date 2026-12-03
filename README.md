@@ -9,8 +9,8 @@ directories, once or periodically, and whenever you get back to your Mac, while 
 jj-fetch list ~/src            # the repositories that would be fetched
 jj-fetch fetch ~/src           # fetch them all once
 jj-fetch power                 # the current power source, according to IOKit
-jj-fetch daemon ~/src          # fetch each 15 minutes after its last fetch completes, and on
-                               # waking, logging in, and unlocking, while on AC power
+jj-fetch daemon ~/src          # fetch each periodically, more often the more often it's updated,
+                               # and on waking, logging in, and unlocking, while on AC power
 ```
 
 For each repository, `jj-fetch` runs:
@@ -36,9 +36,16 @@ jj --repository <workspace> --ignore-working-copy git fetch --all-remotes
   then 10, 20, and so on, until `--retry-for` (default 5m) has passed since the first failure. Other
   failures, like missing credentials or permissions, aren't retried, and nor are any that `jj-fetch`
   doesn't recognize. The daemon tries them again at their next fetch regardless.
-- **The daemon** fetches each repository `--interval` (default 15m) after its last fetch, including
-  any retries, completed, while on AC power, but not on battery or UPS power. It looks for new
-  repositories every `--interval`, too. Instead of checking the power source periodically, it's
+- **How often:** the daemon fetches repositories with recent or frequent updates more often, and those
+  that are rarely updated less often, so that updates are fetched as soon as possible for the number
+  of fetches made. The time from when a repository's fetch, including any retries, completes to its
+  next is proportional to the square root of the time between its updates, within `--min-interval`
+  (default 1m) and `--max-interval` (default 6h). With the defaults, that's about 8 minutes for a
+  repository updated an hour ago, 40 minutes for one updated a day ago, and 3½ hours for one updated
+  a month ago, or less if it had several updates before that. Updates are found in jj's operation
+  log, so they include those you fetched yourself.
+- **The daemon** only fetches while on AC power, not on battery or UPS power. It looks for new
+  repositories every 15 minutes. Instead of checking the power source periodically, it's
   notified by IOKit (`IOPSCreateLimitedPowerNotification`) when the Mac switches between AC power and
   battery or UPS power. So, while unplugged, it sets no timers and doesn't wake the CPU at all. When
   plugged back in, it fetches right away if a fetch is overdue. Fetches already started when the Mac
@@ -46,7 +53,7 @@ jj --repository <workspace> --ignore-working-copy git fetch --all-remotes
 - **Waking, logging in, and unlocking:** while on AC power, the daemon also fetches when the Mac
   wakes from sleep, or when you log in at its console, switch back to your account, or unlock its
   screen, except repositories it successfully fetched within the last minute. So waking and then unlocking cause
-  a single fetch. The next periodic fetch is an interval later.
+  a single fetch.
   IOKit reports all of these, even to a daemon that isn't running in your login session: waking
   through `IORegisterForSystemPower`, which ignores the "dark wakes" of Power Nap, and logging in
   and unlocking through changes to the console's login sessions (`IOConsoleUsers`).
@@ -76,7 +83,7 @@ The flake's `darwinModules.default` runs the daemon for each configured user as 
             users.alice.directories = [ "/Users/alice/src" ];
             users.bob = {
               directories = [ "/Users/bob/code" ];
-              interval = "1h";
+              minInterval = "10m";
             };
           };
         }
@@ -88,7 +95,7 @@ The flake's `darwinModules.default` runs the daemon for each configured user as 
 
 Each user's daemon runs as that user, with `HOME` set to their home directory, Nix's `git` and then
 the system's `ssh` on `PATH`, and logs to `~/Library/Logs/jj-fetch.log`. See
-[the module](nix/darwin-module.nix) for all options, including `interval`, `maxDepth`, `extraArgs`,
+[the module](nix/darwin-module.nix) for all options, including `minInterval`, `maxInterval`, `maxDepth`, `extraArgs`,
 `logFile`, `jujutsuPackage` and `gitPackage`.
 
 Since the daemon may run while nobody is logged in, it can't use an SSH agent or prompt for a key's

@@ -4,6 +4,7 @@ mod discover;
 mod fetch;
 mod log;
 mod network;
+mod pace;
 mod power;
 mod retry;
 mod run_loop;
@@ -20,6 +21,7 @@ use clap::{Args, Parser, Subcommand};
 use crate::discover::Discovery;
 use crate::fetch::{Fetcher, indent};
 use crate::log::log;
+use crate::pace::Pace;
 use crate::retry::{Backoff, Outcome};
 
 /// Fetch all remotes of every Jujutsu repository in a directory.
@@ -34,15 +36,20 @@ struct Cli {
 enum Command {
     /// Fetch all remotes of every repository once
     Fetch(FetchArgs),
-    /// Fetch all remotes of every repository periodically, and on waking, logging in, and
-    /// unlocking, while on AC power and online
+    /// Fetch all remotes of every repository periodically, more often the more often it's updated,
+    /// and on waking, logging in, and unlocking, while on AC power and online
     Daemon {
         #[command(flatten)]
         fetch: FetchArgs,
 
-        /// How long to wait after a repository's fetch completes before its next
-        #[arg(long, default_value = "15m", value_parser = parse_duration)]
-        interval: Duration,
+        /// How long to wait, at least, after a repository's fetch completes before its next
+        #[arg(long, default_value = "1m", value_parser = parse_duration)]
+        min_interval: Duration,
+
+        /// How long to wait, at most, after a repository's fetch completes before its next, however
+        /// rarely it's updated
+        #[arg(long, default_value = "6h", value_parser = parse_duration)]
+        max_interval: Duration,
     },
     /// Print the current power source
     Power,
@@ -162,6 +169,19 @@ fn fetch(fetcher: &Fetcher, workspace: &Path) -> Outcome {
     }
 }
 
+/// When a repository was last updated, latest first, or `None`, logging why, if that's unknown.
+fn updates(fetcher: &Fetcher, workspace: &Path) -> Option<Vec<SystemTime>> {
+    fetcher
+        .updates(workspace)
+        .inspect_err(|error| {
+            log!(
+                "couldn't tell when {} was updated: {error}",
+                workspace.display()
+            );
+        })
+        .ok()
+}
+
 impl SearchArgs {
     /// Finds the repositories to fetch, logging any paths that couldn't be searched.
     fn discover(&self) -> Discovery {
@@ -178,17 +198,21 @@ fn main() -> ExitCode {
         Command::Fetch(fetch) => exit_code(fetch.run()),
         Command::Daemon {
             fetch: args,
-            interval,
+            min_interval,
+            max_interval,
         } => {
             let fetcher = args.fetcher();
             let error = daemon::run(
-                interval,
+                Pace {
+                    min_interval,
+                    max_interval,
+                },
                 args.retry_for,
                 move || {
                     let repos = args.search.discover().repos;
                     repos.into_iter().map(|repo| repo.workspace).collect()
                 },
-                move |workspace| fetch(&fetcher, workspace),
+                move |workspace| (fetch(&fetcher, workspace), updates(&fetcher, workspace)),
             );
             log!("couldn't watch for events: {error}");
             ExitCode::FAILURE
