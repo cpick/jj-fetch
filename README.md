@@ -9,8 +9,8 @@ directories, once or periodically, and whenever you get back to your Mac, while 
 jj-fetch list ~/src            # the repositories that would be fetched
 jj-fetch fetch ~/src           # fetch them all once
 jj-fetch power                 # the current power source, according to IOKit
-jj-fetch daemon ~/src          # fetch 15 minutes after each fetch completes, and on waking,
-                               # logging in, and unlocking, while on AC power
+jj-fetch daemon ~/src          # fetch each 15 minutes after its last fetch completes, and on
+                               # waking, logging in, and unlocking, while on AC power
 ```
 
 For each repository, `jj-fetch` runs:
@@ -28,22 +28,24 @@ jj --repository <workspace> --ignore-working-copy git fetch --all-remotes
   files you're editing. If a fetch abandons commits your working-copy commit was based on, jj will
   ask you to run `jj workspace update-stale`.
 - **Concurrency and timeouts:** up to `--jobs` (default 4) repositories are fetched at once, and a
-  fetch running longer than `--timeout` (default 5m) is stopped. Git won't prompt for credentials.
+  fetch running longer than `--timeout` (default 5m) is stopped. Each repository is fetched, and
+  retried, independently, so a slow or failing one doesn't hold up the others, unless `--jobs` of them
+  are slow at once. Git won't prompt for credentials.
 - **Retries:** repositories whose fetches fail for reasons that may pass, like network problems,
   timeouts, server errors, or another Git process using the repository, are retried after 5 seconds,
   then 10, 20, and so on, until `--retry-for` (default 5m) has passed since the first failure. Other
   failures, like missing credentials or permissions, aren't retried, and nor are any that `jj-fetch`
-  doesn't recognize. The daemon tries all repositories again at its next fetch regardless.
-- **The daemon** fetches `--interval` (default 15m) after the last fetch, including any retries,
-  completed, while on AC power, but not on battery or UPS power. Instead of checking the power
-  source periodically, it's notified by IOKit (`IOPSCreateLimitedPowerNotification`) when the Mac
-  switches between AC power and battery or UPS power. So, while unplugged, it sets no timers and
-  doesn't wake the CPU at all. When plugged back in, it fetches right away if a fetch is overdue. A
-  fetch already running when the Mac is unplugged is allowed to finish. Fetches that changed nothing
-  aren't logged.
+  doesn't recognize. The daemon tries them again at their next fetch regardless.
+- **The daemon** fetches each repository `--interval` (default 15m) after its last fetch, including
+  any retries, completed, while on AC power, but not on battery or UPS power. It looks for new
+  repositories every `--interval`, too. Instead of checking the power source periodically, it's
+  notified by IOKit (`IOPSCreateLimitedPowerNotification`) when the Mac switches between AC power and
+  battery or UPS power. So, while unplugged, it sets no timers and doesn't wake the CPU at all. When
+  plugged back in, it fetches right away if a fetch is overdue. Fetches already started when the Mac
+  is unplugged are allowed to finish. Fetches that changed nothing aren't logged.
 - **Waking, logging in, and unlocking:** while on AC power, the daemon also fetches when the Mac
   wakes from sleep, or when you log in at its console, switch back to your account, or unlock its
-  screen, unless it successfully fetched within the last minute. So waking and then unlocking cause
+  screen, except repositories it successfully fetched within the last minute. So waking and then unlocking cause
   a single fetch. The next periodic fetch is an interval later.
   IOKit reports all of these, even to a daemon that isn't running in your login session: waking
   through `IORegisterForSystemPower`, which ignores the "dark wakes" of Power Nap, and logging in

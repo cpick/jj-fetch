@@ -1,22 +1,27 @@
 //! Fetching periodically, and when the user returns to the computer, while on AC power.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
 use crate::log::log;
 use crate::power::{self, PowerSource};
-use crate::retry::{Backoff, Outcome, Scope};
+use crate::retry::{Backoff, Outcome};
 use crate::{console, network, run_loop, wake};
 
 /// How recently a fetch must have started for waking, logging in, or unlocking not to cause
 /// another: long enough that waking and then unlocking cause just one.
 pub const RECENT: Duration = Duration::from_secs(60);
 
-/// Calls `fetch` `interval` after the last fetch completed, and when the computer wakes or the user
-/// logs in or unlocks it, while on AC power and online, forever. Retries failures that may pass for
-/// up to `retry_for`.
+/// Calls `fetch` for each repository that `search` finds, `interval` after its last fetch completed,
+/// and when the computer wakes or the user logs in or unlocks it, while on AC power and online,
+/// forever. Retries failures that may pass for up to `retry_for`.
+///
+/// Each call to `fetch` has its own thread, so that none holds up another repository's.
 ///
 /// Rather than checking the power source and network periodically, it waits for macOS to say that
 /// they changed. So off AC power or offline, it sets no timers. Returns only if it can't watch for
@@ -24,21 +29,34 @@ pub const RECENT: Duration = Duration::from_secs(60);
 pub fn run(
     interval: Duration,
     retry_for: Duration,
-    mut fetch: impl FnMut(Scope) -> Outcome + Send + 'static,
+    search: impl FnMut() -> Vec<PathBuf> + Send + 'static,
+    fetch: impl Fn(&Path) -> Outcome + Send + Sync + 'static,
 ) -> String {
     log!(
-        "fetching {} after each fetch completes, and on waking, logging in, and unlocking, while on \
+        "fetching each repository {} after its last fetch completes, and on waking, logging in, and unlocking, while on \
          AC power",
         humantime::format_duration(interval)
     );
     let (sender, receiver) = mpsc::channel();
-    // Fetch on another thread, leaving this one to wait in its run loop for notifications.
+    let fetch = Arc::new(fetch);
+    let fetched_sender = sender.clone();
+    let start_fetch = move |workspace: &Path| {
+        let workspace = workspace.to_owned();
+        let fetch = Arc::clone(&fetch);
+        let sender = fetched_sender.clone();
+        thread::spawn(move || {
+            let outcome = fetch(&workspace);
+            let _ = sender.send(Event::Fetched(workspace, outcome));
+        });
+    };
+    // Schedule on another thread, leaving this one to wait in its run loop for notifications.
     thread::spawn(move || {
         fetch_while_on_ac_power(
             interval,
             retry_for,
             &mut Notifications(receiver),
-            &mut fetch,
+            search,
+            start_fetch,
         );
     });
     let Err(error) = watch(sender);
@@ -49,7 +67,7 @@ pub fn run(
 ///
 /// Returns only if it can't subscribe to the notifications.
 fn watch(sender: Sender<Event>) -> Result<Infallible, String> {
-    // Sending only fails if the fetching thread has gone, which only a panic (aborting) could
+    // Sending only fails if the scheduling thread has gone, which only a panic (aborting) could
     // cause.
     let power_sender = sender.clone();
     power::subscribe(move |source| {
@@ -69,7 +87,7 @@ fn watch(sender: Sender<Event>) -> Result<Infallible, String> {
     run_loop::run()
 }
 
-/// Something that happened that may call for a fetch.
+/// Something that happened that may call for a fetch, or the end of one.
 #[derive(Debug, PartialEq)]
 pub enum Event {
     /// The power source changed, to this (or to something that couldn't be read).
@@ -82,6 +100,8 @@ pub enum Event {
     Console(Result<bool, String>),
     /// The network changed: whether there's now a connection.
     Network(bool),
+    /// The fetch of the repository with this workspace finished.
+    Fetched(PathBuf, Outcome),
 }
 
 /// What waiting for an event came to.
@@ -126,9 +146,13 @@ impl Events for Notifications {
     }
 }
 
-/// Calls `fetch` `interval` after the last fetch completed, and when the computer wakes or the user
-/// logs in or unlocks it, while `events` last said the computer is on AC power and online, until
-/// `events` closes.
+/// Calls `start_fetch` for each repository that `search` finds, `interval` after its last fetch
+/// completed, and when the computer wakes or the user logs in or unlocks it, while `events` last said
+/// the computer is on AC power and online, until `events` closes.
+///
+/// `start_fetch` shouldn't wait for the fetch, whose end `events` reports. Each repository has its own
+/// schedule, so a slow or failing fetch doesn't hold up the others. The search is repeated every
+/// `interval`, too.
 ///
 /// Failures that may pass are retried, with exponential backoff, for up to `retry_for`.
 ///
@@ -141,26 +165,47 @@ pub fn fetch_while_on_ac_power(
     interval: Duration,
     retry_for: Duration,
     events: &mut impl Events,
-    mut fetch: impl FnMut(Scope) -> Outcome,
+    mut search: impl FnMut() -> Vec<PathBuf>,
+    mut start_fetch: impl FnMut(&Path),
 ) {
-    let mut schedule = Schedule::new(interval, retry_for);
+    let mut schedules: BTreeMap<PathBuf, Schedule> = BTreeMap::new();
+    let mut last_search: Option<SystemTime> = None;
     let mut source = None;
     let mut console = None;
     let mut online = None;
     loop {
         let timeout = if source == Some(Ok(PowerSource::Ac)) && online == Some(true) {
             let now = events.now();
-            if let Some(scope) = schedule.due(now) {
-                let outcome = fetch(scope);
-                schedule.record_fetch(scope, now, events.now(), outcome);
-                continue;
+            if time_left(interval, last_search, now).is_zero() {
+                let found = search();
+                // Keep track of running fetches, so as not to start others in the same repositories.
+                schedules.retain(|workspace, schedule| {
+                    schedule.is_fetching() || found.contains(workspace)
+                });
+                for workspace in found {
+                    schedules
+                        .entry(workspace)
+                        .or_insert_with(|| Schedule::new(interval, retry_for));
+                }
+                last_search = Some(now);
             }
-            Some(schedule.until_due(now))
+            for (workspace, schedule) in &mut schedules {
+                if schedule.is_due(now) {
+                    schedule.start_fetch(now);
+                    start_fetch(workspace);
+                }
+            }
+            schedules
+                .values()
+                .filter_map(|schedule| schedule.until_due(now))
+                .chain([time_left(interval, last_search, now)])
+                .min()
         } else {
             None
         };
 
-        let fetch_because = match events.wait(timeout) {
+        // Why to fetch, and which repositories.
+        let fetch_because: Option<(&str, WantsFetch)> = match events.wait(timeout) {
             Wait::Event(Event::Power(new_source)) => {
                 if source.as_ref() != Some(&new_source) {
                     match &new_source {
@@ -172,14 +217,12 @@ pub fn fetch_while_on_ac_power(
                     }
                 }
                 if new_source != Ok(PowerSource::Ac) {
-                    schedule.cancel_request();
+                    schedules.values_mut().for_each(Schedule::cancel_request);
                 }
                 source = Some(new_source);
                 None
             }
-            Wait::Event(Event::Woke) => {
-                (!schedule.fetched_recently(events.now())).then_some("woke from sleep")
-            }
+            Wait::Event(Event::Woke) => Some(("woke from sleep", Schedule::is_stale)),
             Wait::Event(Event::Console(new_console)) => {
                 // Only a change known to be from inactive to active counts.
                 let returned = console == Some(Ok(false)) && new_console == Ok(true);
@@ -189,8 +232,7 @@ pub fn fetch_while_on_ac_power(
                     log!("couldn't read the console's users: {error}");
                 }
                 console = Some(new_console);
-                (returned && !schedule.fetched_recently(events.now()))
-                    .then_some("logged in or unlocked")
+                returned.then_some(("logged in or unlocked", Schedule::is_stale))
             }
             Wait::Event(Event::Network(new_online)) => {
                 let reconnected = online == Some(false) && new_online;
@@ -202,42 +244,71 @@ pub fn fetch_while_on_ac_power(
                 online = Some(new_online);
                 // The fetch may have failed for want of the connection, as when it started on
                 // waking, before macOS noticed that the connection had gone.
-                (reconnected && schedule.last_outcome() == Some(Outcome::Retryable))
-                    .then_some("the last fetch failed")
+                reconnected.then_some(("the last fetch failed", |schedule, _| {
+                    schedule.last_outcome() == Some(Outcome::Retryable)
+                }))
+            }
+            Wait::Event(Event::Fetched(workspace, outcome)) => {
+                if let Some(schedule) = schedules.get_mut(&workspace) {
+                    schedule.finish_fetch(&workspace, events.now(), outcome);
+                }
+                None
             }
             Wait::TimedOut => None,
             Wait::Closed => return,
         };
-        if let Some(reason) = fetch_because
+        if let Some((reason, wants_fetch)) = fetch_because
             && source == Some(Ok(PowerSource::Ac))
-            && schedule.request_fetch()
         {
-            let when = if online == Some(true) {
-                ""
-            } else {
-                " once online"
-            };
-            log!("{reason}: fetching{when}");
+            let now = events.now();
+            let mut requested = false;
+            for schedule in schedules.values_mut() {
+                requested |= wants_fetch(schedule, now) && schedule.request_fetch();
+            }
+            if requested {
+                // Look for new repositories, too.
+                last_search = None;
+                let when = if online == Some(true) {
+                    ""
+                } else {
+                    " once online"
+                };
+                log!("{reason}: fetching{when}");
+            }
         }
     }
 }
 
-/// Tracks when fetches are due.
+/// Whether something that happened calls for a fetch of the repository with this schedule, at a time.
+type WantsFetch = fn(&Schedule, SystemTime) -> bool;
+
+/// How much of `interval` is left at `now`, if it started at `since`.
+///
+/// That's none of it if it never started, or if the clock went backwards, making the time since
+/// unknowable.
+fn time_left(interval: Duration, since: Option<SystemTime>, now: SystemTime) -> Duration {
+    since
+        .and_then(|since| now.duration_since(since).ok())
+        .map_or(Duration::ZERO, |elapsed| interval.saturating_sub(elapsed))
+}
+
+/// Tracks when a repository's fetches are due.
 pub struct Schedule {
     interval: Duration,
     retry_for: Duration,
+    /// When the fetch that's running started, if one is.
+    fetching_since: Option<SystemTime>,
     last_fetch: Option<LastFetch>,
-    /// Whether a fetch was asked for since the last one.
+    backoff: Backoff,
+    /// Whether a fetch was asked for since the last one started.
     requested: bool,
 }
 
-/// The last fetch of every repository, and any retries since.
+/// The last fetch, or retry of one, to complete.
 struct LastFetch {
     started: SystemTime,
-    /// When it, or its last retry so far, completed.
     finished: SystemTime,
     outcome: Outcome,
-    backoff: Backoff,
     retry_at: Option<SystemTime>,
 }
 
@@ -246,97 +317,91 @@ impl Schedule {
         Schedule {
             interval,
             retry_for,
+            fetching_since: None,
             last_fetch: None,
+            backoff: Backoff::new(retry_for),
             requested: false,
         }
     }
 
-    /// What's due to be fetched at `now`, if anything.
-    pub fn due(&self, now: SystemTime) -> Option<Scope> {
-        if self.until_fetch(now).is_zero() {
-            Some(Scope::All)
-        } else if self.until_due(now).is_zero() {
-            Some(Scope::Retryable)
-        } else {
-            None
-        }
+    /// Whether a fetch or a retry is due at `now`.
+    pub fn is_due(&self, now: SystemTime) -> bool {
+        self.until_due(now).is_some_and(|left| left.is_zero())
     }
 
-    /// How long until a fetch or a retry is due, from `now`.
-    pub fn until_due(&self, now: SystemTime) -> Duration {
+    /// How long until a fetch or a retry is due, from `now`, or `None` while one is running.
+    pub fn until_due(&self, now: SystemTime) -> Option<Duration> {
+        if self.is_fetching() {
+            return None;
+        }
         let until_fetch = self.until_fetch(now);
-        match self.last_fetch.as_ref().and_then(|last| last.retry_at) {
-            // An error means that the time to retry has passed.
-            Some(retry_at) => until_fetch.min(retry_at.duration_since(now).unwrap_or_default()),
-            None => until_fetch,
-        }
+        Some(
+            match self.last_fetch.as_ref().and_then(|last| last.retry_at) {
+                // An error means that the time to retry has passed.
+                Some(retry_at) => until_fetch.min(retry_at.duration_since(now).unwrap_or_default()),
+                None => until_fetch,
+            },
+        )
     }
 
-    /// How long until a fetch of every repository is due, from `now`.
+    /// How long until a fetch that isn't a retry is due, from `now`.
     fn until_fetch(&self, now: SystemTime) -> Duration {
         if self.requested {
             return Duration::ZERO;
         }
-        let Some(last) = &self.last_fetch else {
-            return Duration::ZERO;
-        };
-        // An error means the clock went backwards, making the time since unknowable.
-        now.duration_since(last.finished)
-            .map_or(Duration::ZERO, |elapsed| {
-                self.interval.saturating_sub(elapsed)
-            })
+        let finished = self.last_fetch.as_ref().map(|last| last.finished);
+        time_left(self.interval, finished, now)
     }
 
-    /// Whether a fetch that succeeded started within `RECENT` of `now`.
-    pub fn fetched_recently(&self, now: SystemTime) -> bool {
-        self.last_fetch.as_ref().is_some_and(|last| {
+    /// Whether a fetch is running.
+    pub fn is_fetching(&self) -> bool {
+        self.fetching_since.is_some()
+    }
+
+    /// Whether no fetch that succeeded started within `RECENT` of `now`.
+    pub fn is_stale(&self, now: SystemTime) -> bool {
+        !self.last_fetch.as_ref().is_some_and(|last| {
             last.outcome == Outcome::Succeeded
-                // An error means the clock went backwards, making the time since unknowable.
-                && now
-                    .duration_since(last.started)
-                    .is_ok_and(|elapsed| elapsed < RECENT)
+                && !time_left(RECENT, Some(last.started), now).is_zero()
         })
     }
 
-    /// What came of the last fetch, if there was one.
+    /// What came of the last fetch to complete, if there was one.
     pub fn last_outcome(&self) -> Option<Outcome> {
         self.last_fetch.as_ref().map(|last| last.outcome)
     }
 
-    /// Records a fetch, and schedules a retry if that may help.
+    /// Records that a fetch, or a retry if that's all that's due, started at `now`.
     ///
-    /// A fetch of every repository satisfies any request.
-    pub fn record_fetch(
-        &mut self,
-        scope: Scope,
-        started: SystemTime,
-        finished: SystemTime,
-        outcome: Outcome,
-    ) {
-        let last = match (scope, self.last_fetch.take()) {
-            (Scope::Retryable, Some(last)) => last,
-            _ => {
-                self.requested = false;
-                LastFetch {
-                    started,
-                    finished,
-                    outcome,
-                    backoff: Backoff::new(self.retry_for),
-                    retry_at: None,
-                }
-            }
-        };
-        let last = self.last_fetch.insert(last);
-        last.finished = finished;
-        last.outcome = outcome;
-        last.retry_at = if outcome == Outcome::Retryable {
-            last.backoff.next_delay(finished).map(|d| finished + d)
+    /// It satisfies any request.
+    pub fn start_fetch(&mut self, now: SystemTime) {
+        if self.until_fetch(now).is_zero() {
+            self.backoff = Backoff::new(self.retry_for);
+        }
+        self.requested = false;
+        self.fetching_since = Some(now);
+    }
+
+    /// Records that the running fetch, of `workspace`, finished at `now`, and schedules a retry if
+    /// that may help.
+    pub fn finish_fetch(&mut self, workspace: &Path, now: SystemTime, outcome: Outcome) {
+        let retry_at = if outcome == Outcome::Retryable {
+            self.backoff.next_delay(workspace, now).map(|d| now + d)
         } else {
             None
         };
+        self.last_fetch = Some(LastFetch {
+            started: self.fetching_since.take().unwrap_or(now),
+            finished: now,
+            outcome,
+            retry_at,
+        });
+        // Anything asked for while it was running may not need another.
+        self.requested &= self.is_stale(now);
     }
 
-    /// Asks for a fetch right away, unless one is already asked for. Returns whether it wasn't.
+    /// Asks for a fetch right away, or once the running one finishes, unless one is already asked
+    /// for. Returns whether it wasn't.
     pub fn request_fetch(&mut self) -> bool {
         !std::mem::replace(&mut self.requested, true)
     }
@@ -349,7 +414,7 @@ impl Schedule {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::rc::Rc;
 
@@ -366,65 +431,77 @@ mod tests {
         Duration::from_secs(minutes * 60)
     }
 
+    /// Records a fetch that succeeded.
+    fn fetch(schedule: &mut Schedule, started: SystemTime, finished: SystemTime) {
+        schedule.start_fetch(started);
+        schedule.finish_fetch(Path::new("repo"), finished, Outcome::Succeeded);
+    }
+
     #[test]
     fn is_due_before_the_first_fetch() {
-        assert_eq!(
-            Schedule::new(INTERVAL, RETRY_FOR).due(at(0)),
-            Some(Scope::All)
-        );
+        assert!(Schedule::new(INTERVAL, RETRY_FOR).is_due(at(0)));
     }
 
     #[test]
     fn is_due_once_the_interval_has_passed() {
         let mut schedule = Schedule::new(INTERVAL, RETRY_FOR);
-        schedule.record_fetch(Scope::All, at(0), at(0), Outcome::Succeeded);
+        fetch(&mut schedule, at(0), at(0));
 
-        assert_eq!(schedule.due(at(0)), None);
-        assert_eq!(schedule.due(at(INTERVAL.as_secs() - 1)), None);
-        assert_eq!(schedule.due(at(INTERVAL.as_secs())), Some(Scope::All));
-        assert_eq!(schedule.due(at(10 * INTERVAL.as_secs())), Some(Scope::All));
+        assert!(!schedule.is_due(at(0)));
+        assert!(!schedule.is_due(at(INTERVAL.as_secs() - 1)));
+        assert!(schedule.is_due(at(INTERVAL.as_secs())));
+        assert!(schedule.is_due(at(10 * INTERVAL.as_secs())));
     }
 
     #[test]
     fn counts_the_interval_from_when_the_last_fetch_completed() {
         let mut schedule = Schedule::new(INTERVAL, RETRY_FOR);
-        schedule.record_fetch(Scope::All, at(0), at(60), Outcome::Succeeded);
+        fetch(&mut schedule, at(0), at(60));
 
-        assert_eq!(schedule.until_due(at(60)), INTERVAL);
-        assert_eq!(schedule.due(at(INTERVAL.as_secs())), None);
-        assert_eq!(schedule.due(at(60 + INTERVAL.as_secs())), Some(Scope::All));
+        assert_eq!(schedule.until_due(at(60)), Some(INTERVAL));
+        assert!(!schedule.is_due(at(INTERVAL.as_secs())));
+        assert!(schedule.is_due(at(60 + INTERVAL.as_secs())));
     }
 
     #[test]
     fn is_due_after_the_clock_goes_backwards() {
         let mut schedule = Schedule::new(INTERVAL, RETRY_FOR);
-        schedule.record_fetch(Scope::All, at(100), at(100), Outcome::Succeeded);
+        fetch(&mut schedule, at(100), at(100));
 
-        assert_eq!(schedule.due(at(99)), Some(Scope::All));
+        assert!(schedule.is_due(at(99)));
+    }
+
+    #[test]
+    fn is_not_due_while_fetching() {
+        let mut schedule = Schedule::new(INTERVAL, RETRY_FOR);
+        schedule.start_fetch(at(0));
+        schedule.request_fetch();
+
+        assert_eq!(schedule.until_due(at(10 * INTERVAL.as_secs())), None);
     }
 
     #[test]
     fn counts_down_until_due() {
         let mut schedule = Schedule::new(INTERVAL, RETRY_FOR);
-        assert_eq!(schedule.until_due(at(0)), Duration::ZERO);
+        assert_eq!(schedule.until_due(at(0)), Some(Duration::ZERO));
 
-        schedule.record_fetch(Scope::All, at(100), at(100), Outcome::Succeeded);
+        fetch(&mut schedule, at(100), at(100));
 
-        assert_eq!(schedule.until_due(at(100)), INTERVAL);
-        assert_eq!(schedule.until_due(at(160)), INTERVAL - minutes(1));
+        assert_eq!(schedule.until_due(at(100)), Some(INTERVAL));
+        assert_eq!(schedule.until_due(at(160)), Some(INTERVAL - minutes(1)));
         assert_eq!(
             schedule.until_due(at(100 + INTERVAL.as_secs())),
-            Duration::ZERO
+            Some(Duration::ZERO)
         );
-        assert_eq!(schedule.until_due(at(100_000)), Duration::ZERO);
-        assert_eq!(schedule.until_due(at(99)), Duration::ZERO);
+        assert_eq!(schedule.until_due(at(100_000)), Some(Duration::ZERO));
+        assert_eq!(schedule.until_due(at(99)), Some(Duration::ZERO));
     }
 
     /// Plays back scripted events in virtual time, recording how the daemon waits.
     struct FakeEvents {
         clock: Rc<Cell<SystemTime>>,
         /// When each event happens, relative to the start.
-        events: VecDeque<(Duration, Event)>,
+        events: Rc<RefCell<VecDeque<(Duration, Event)>>>,
         /// When to close, if not already waiting for an event that'll never come.
         end: Duration,
         /// How long each fetch of the repository takes.
@@ -444,7 +521,7 @@ mod tests {
             events.push_front((minutes(0), Event::Network(true)));
             FakeEvents {
                 clock: Rc::new(Cell::new(at(0))),
-                events,
+                events: Rc::new(RefCell::new(events)),
                 end,
                 fetch_time: Duration::ZERO,
                 outcomes: VecDeque::new(),
@@ -464,14 +541,24 @@ mod tests {
             let mut outcomes = std::mem::take(&mut self.outcomes);
             let mut fetches = Vec::new();
             let mut other_fetches = Vec::new();
-            fetch_while_on_ac_power(INTERVAL, RETRY_FOR, self, |scope| {
+            let events = Rc::clone(&self.events);
+            let search = || vec![PathBuf::from("repo"), PathBuf::from("other")];
+            fetch_while_on_ac_power(INTERVAL, RETRY_FOR, self, search, |workspace| {
                 let elapsed = clock.get().duration_since(at(0)).unwrap();
-                fetches.push(elapsed);
-                if scope == Scope::All {
+                let (finished, outcome) = if workspace == Path::new("repo") {
+                    fetches.push(elapsed);
+                    let outcome = outcomes.pop_front().unwrap_or(Outcome::Succeeded);
+                    (elapsed + fetch_time, outcome)
+                } else {
                     other_fetches.push(elapsed);
-                }
-                clock.set(clock.get() + fetch_time);
-                outcomes.pop_front().unwrap_or(Outcome::Succeeded)
+                    (elapsed, Outcome::Succeeded)
+                };
+                let mut events = events.borrow_mut();
+                let index = events.partition_point(|(event_at, _)| *event_at < finished);
+                events.insert(
+                    index,
+                    (finished, Event::Fetched(workspace.to_owned(), outcome)),
+                );
             });
             self.other_fetches = other_fetches;
             fetches
@@ -492,9 +579,13 @@ mod tests {
             let now = self.elapsed();
             self.waits.push((now, timeout));
             let deadline = timeout.map(|timeout| now + timeout);
-            match self.events.front() {
-                Some((event_at, _)) if deadline.is_none_or(|deadline| *event_at <= deadline) => {
-                    let (event_at, event) = self.events.pop_front().unwrap();
+            let mut events = self.events.borrow_mut();
+            match events.front() {
+                Some((event_at, _))
+                    if *event_at <= self.end
+                        && deadline.is_none_or(|deadline| *event_at <= deadline) =>
+                {
+                    let (event_at, event) = events.pop_front().unwrap();
                     self.clock.set(at(0) + event_at.max(now));
                     Wait::Event(event)
                 }

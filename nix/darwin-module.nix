@@ -27,7 +27,7 @@ let
           type = types.str;
           default = cfg.interval;
           defaultText = lib.literalExpression "config.services.jj-fetch.interval";
-          description = "How long to wait after a fetch completes before the next, while on AC power.";
+          description = "How long to wait after a repository's fetch completes before its next, while on AC power.";
         };
 
         maxDepth = mkOption {
@@ -96,8 +96,8 @@ in
       default = "15m";
       example = "1h";
       description = ''
-        How long to wait after a fetch completes before the next, while on AC power, unless
-        overridden for a user.
+        How long to wait after a repository's fetch completes before its next, while on AC power,
+        unless overridden for a user.
       '';
     };
 

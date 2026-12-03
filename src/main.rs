@@ -10,10 +10,8 @@ mod run_loop;
 mod wake;
 
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -22,7 +20,7 @@ use clap::{Args, Parser, Subcommand};
 use crate::discover::Discovery;
 use crate::fetch::{Fetcher, indent};
 use crate::log::log;
-use crate::retry::{Backoff, Outcome, Scope};
+use crate::retry::{Backoff, Outcome};
 
 /// Fetch all remotes of every Jujutsu repository in a directory.
 #[derive(Parser)]
@@ -42,7 +40,7 @@ enum Command {
         #[command(flatten)]
         fetch: FetchArgs,
 
-        /// How long to wait after a fetch completes before the next
+        /// How long to wait after a repository's fetch completes before its next
         #[arg(long, default_value = "15m", value_parser = parse_duration)]
         interval: Duration,
     },
@@ -95,78 +93,71 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
     }
 }
 
-/// What's left of a fetch of every repository, after any retries so far.
-#[derive(Default)]
-struct Failures {
-    /// Whether anything failed for a reason that retrying won't help.
-    permanent: bool,
-    /// The workspaces of the repositories that are worth retrying.
-    retryable: Vec<PathBuf>,
-}
-
 impl FetchArgs {
-    /// Fetches every repository found, retrying while that may help, and returns whether all
+    /// Fetches every repository found, retrying each while that may help, and returns whether all
     /// succeeded.
     fn run(&self) -> bool {
-        let mut failures = Failures::default();
-        let mut backoff = Backoff::new(self.retry_for);
-        let mut outcome = self.fetch(Scope::All, &mut failures);
-        while outcome == Outcome::Retryable
-            && let Some(delay) = backoff.next_delay(SystemTime::now())
-        {
-            thread::sleep(delay);
-            outcome = self.fetch(Scope::Retryable, &mut failures);
-        }
-        outcome == Outcome::Succeeded
-    }
-
-    /// Fetches every repository found, or only those that `failures` says are worth retrying,
-    /// logging the results and updating `failures`.
-    fn fetch(&self, scope: Scope, failures: &mut Failures) -> Outcome {
         let started = Instant::now();
-        let workspaces: Vec<PathBuf> = match scope {
-            Scope::All => {
-                let discovery = self.search.discover();
-                failures.permanent = !discovery.errors.is_empty();
-                discovery.repos.into_iter().map(|r| r.workspace).collect()
-            }
-            Scope::Retryable => std::mem::take(&mut failures.retryable),
-        };
-        let fetcher = Fetcher {
-            jj: self.jj.clone(),
-            timeout: self.timeout,
-        };
-        let failed = AtomicUsize::new(0);
-        let retryable = Mutex::new(Vec::new());
-        fetcher.fetch_all(&workspaces, self.jobs.get(), |workspace, result| {
-            match result {
-                // Keep the log quiet when there's nothing new.
-                Ok(output) if output.trim_end().ends_with("\nNothing changed.") => {}
-                Ok(output) => log!("fetched {}{}", workspace.display(), indent(&output)),
-                Err(error) => {
-                    failed.fetch_add(1, Ordering::Relaxed);
-                    if error.is_transient() {
-                        retryable.lock().unwrap().push(workspace.to_owned());
-                    }
-                    log!("couldn't fetch {}: {error}", workspace.display());
-                }
-            }
+        let discovery = self.search.discover();
+        let fetcher = self.fetcher();
+        let fetched = thread::scope(|scope| {
+            // Each has its own thread, so that none waits for another's retries.
+            let fetches: Vec<_> = discovery
+                .repos
+                .iter()
+                .map(|repo| scope.spawn(|| self.fetch_with_retries(&fetcher, &repo.workspace)))
+                .collect();
+            fetches
+                .into_iter()
+                .map(|fetch| fetch.join().unwrap())
+                .filter(|outcome| *outcome == Outcome::Succeeded)
+                .count()
         });
-        let failed = failed.into_inner();
-        failures.retryable = retryable.into_inner().unwrap();
-        failures.permanent |= failed > failures.retryable.len();
         log!(
             "fetched {} of {} repositories in {}s",
-            workspaces.len() - failed,
-            workspaces.len(),
+            fetched,
+            discovery.repos.len(),
             started.elapsed().as_secs(),
         );
-        if !failures.retryable.is_empty() {
-            Outcome::Retryable
-        } else if failures.permanent {
-            Outcome::Failed
-        } else {
+        discovery.errors.is_empty() && fetched == discovery.repos.len()
+    }
+
+    fn fetch_with_retries(&self, fetcher: &Fetcher, workspace: &Path) -> Outcome {
+        let mut backoff = Backoff::new(self.retry_for);
+        loop {
+            let outcome = fetch(fetcher, workspace);
+            if outcome == Outcome::Retryable
+                && let Some(delay) = backoff.next_delay(workspace, SystemTime::now())
+            {
+                thread::sleep(delay);
+            } else {
+                return outcome;
+            }
+        }
+    }
+
+    fn fetcher(&self) -> Fetcher {
+        Fetcher::new(self.jj.clone(), self.timeout, self.jobs)
+    }
+}
+
+/// Fetches a repository, logging the result.
+fn fetch(fetcher: &Fetcher, workspace: &Path) -> Outcome {
+    match fetcher.fetch(workspace) {
+        Ok(output) => {
+            // Keep the log quiet when there's nothing new.
+            if !output.trim_end().ends_with("\nNothing changed.") {
+                log!("fetched {}{}", workspace.display(), indent(&output));
+            }
             Outcome::Succeeded
+        }
+        Err(error) => {
+            log!("couldn't fetch {}: {error}", workspace.display());
+            if error.is_transient() {
+                Outcome::Retryable
+            } else {
+                Outcome::Failed
+            }
         }
     }
 }
@@ -185,11 +176,20 @@ impl SearchArgs {
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Fetch(fetch) => exit_code(fetch.run()),
-        Command::Daemon { fetch, interval } => {
-            let mut failures = Failures::default();
-            let error = daemon::run(interval, fetch.retry_for, move |scope| {
-                fetch.fetch(scope, &mut failures)
-            });
+        Command::Daemon {
+            fetch: args,
+            interval,
+        } => {
+            let fetcher = args.fetcher();
+            let error = daemon::run(
+                interval,
+                args.retry_for,
+                move || {
+                    let repos = args.search.discover().repos;
+                    repos.into_iter().map(|repo| repo.workspace).collect()
+                },
+                move |workspace| fetch(&fetcher, workspace),
+            );
             log!("couldn't watch for events: {error}");
             ExitCode::FAILURE
         }

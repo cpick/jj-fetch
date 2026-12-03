@@ -2,11 +2,12 @@
 
 use std::fmt;
 use std::io::{self, Read};
+use std::num::NonZeroUsize;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -80,12 +81,15 @@ const PERMANENT: &[&str] = &[
     "returned error: 404",
 ];
 
-/// Runs `jj git fetch` for all remotes of a repository.
+/// Runs `jj git fetch` for all remotes of repositories, a limited number at a time.
 pub struct Fetcher {
     /// The `jj` executable.
-    pub jj: PathBuf,
+    jj: PathBuf,
     /// How long a fetch may take before it's stopped.
-    pub timeout: Duration,
+    timeout: Duration,
+    /// How many more fetches may run now.
+    free_jobs: Mutex<usize>,
+    job_freed: Condvar,
 }
 
 /// Why a fetch failed.
@@ -141,12 +145,34 @@ pub fn indent(output: &str) -> String {
 }
 
 impl Fetcher {
+    /// Runs `jj`, for up to `timeout` each time, in up to `jobs` repositories at once.
+    pub fn new(jj: PathBuf, timeout: Duration, jobs: NonZeroUsize) -> Self {
+        Fetcher {
+            jj,
+            timeout,
+            free_jobs: Mutex::new(jobs.get()),
+            job_freed: Condvar::new(),
+        }
+    }
+
     /// Fetches the bookmarks of all remotes of the repository with a workspace at `workspace`,
-    /// returning jj's output.
+    /// returning jj's output. Waits first if too many other threads are fetching.
     ///
     /// The working copy is neither snapshotted nor updated, so the fetch can't interfere with
     /// edits in progress.
     pub fn fetch(&self, workspace: &Path) -> Result<String, FetchError> {
+        let free_jobs = self.free_jobs.lock().unwrap();
+        *self
+            .job_freed
+            .wait_while(free_jobs, |free| *free == 0)
+            .unwrap() -= 1;
+        let result = self.run_jj(workspace);
+        *self.free_jobs.lock().unwrap() += 1;
+        self.job_freed.notify_one();
+        result
+    }
+
+    fn run_jj(&self, workspace: &Path) -> Result<String, FetchError> {
         let (reader, writer) = io::pipe().map_err(FetchError::Spawn)?;
         let mut command = Command::new(&self.jj);
         command
@@ -190,24 +216,6 @@ impl Fetcher {
             }
             thread::sleep(POLL_INTERVAL);
         }
-    }
-
-    /// Fetches each of `workspaces`, up to `jobs` at a time, calling `on_done` as each finishes.
-    pub fn fetch_all<F>(&self, workspaces: &[PathBuf], jobs: usize, on_done: F)
-    where
-        F: Fn(&Path, Result<String, FetchError>) + Sync,
-    {
-        let next = AtomicUsize::new(0);
-        thread::scope(|scope| {
-            for _ in 0..jobs.clamp(1, workspaces.len().max(1)) {
-                scope.spawn(|| {
-                    while let Some(workspace) = workspaces.get(next.fetch_add(1, Ordering::Relaxed))
-                    {
-                        on_done(workspace, self.fetch(workspace));
-                    }
-                });
-            }
-        });
     }
 }
 
